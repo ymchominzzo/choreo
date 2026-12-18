@@ -12,6 +12,8 @@ PYTHONPATH=./vendor python3 server.py        # MCP stdio 서버
 PYTHONPATH=./vendor python3 test_client.py   # MCP 클라이언트 테스트
 PYTHONPATH=./vendor python3 test_lens.py     # 렌즈 출력 층 테스트
 PYTHONPATH=./vendor python3 test_machine_style.py  # 기계/스타일/프리비즈/check 테스트
+python3 test_duel.py       # 검격 어휘 테스트 (vendor 불필요)
+python3 test_formation.py  # 대형(formation) 문법 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -54,6 +56,10 @@ on collide(A, B) ->
 이름 | net_cast(target=부위, dur=N)  # 그물 투척, 리치 2.2m 가정
 이름 | deflect/shield_block/disarm(contact=shield|forearm|wrist|hand, delay=N)
 이름 | guard(자세) / chiburi() / noto() / winden() / clinch() / escape() / shield_guard() / ready()
+tempo bpm=N
+formation v_shape|line|circle|two_rows(members=N, spacing=N, depth=N, min_spacing=N)
+over(bars=N|beats=N[, bpm=N]) formation | transition(to=v_shape|line|circle|two_rows, paths=straight|curve)
+center_swap(from=이름, to=이름, beats=N, paths=straight|curve)
 ```
 
 미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
@@ -147,3 +153,48 @@ export 출력 층에서만 적용되며 물리 결과는 바뀌지 않는다.
 depth(먼→가까운 순서+깊이), pose(개체별 동작 라벨), clay(화면 bbox 프록시) JSON.
 렌더러 없이 데이터 패스만 낸다.
 `check(dsl)`: 물리 실행 없이 문법·의미 오류를 1부터 시작하는 줄 번호와 함께 반환.
+
+## 대형 문법 (formation, 2026-12-18 구현)
+
+군무 대형 선언·전환·센터 교체. 대형 평면은 x-z(y 위, z 깊이, 작은 z가 앞),
+자리는 actor 선언 순서대로 배정한다(슬롯 i → i번째 actor).
+
+```
+tempo bpm=120
+actor D1 = biped(mass=55, scale=1.0)
+... (D2~D5)
+formation v_shape(members=5, spacing=1.2, depth=1.0)
+over(bars=2) formation | transition(to=line, paths=curve)
+center_swap(from=D1, to=D3, beats=4, paths=curve)
+```
+
+- `v_shape`: 슬롯0 센터 앞, 좌우 쌍이 뒤로 벌어짐(홀수 대칭).
+  `line`: 좌→우 일렬. `circle`: 슬롯0 앞 중앙에서 둘레 순, spacing은
+  이웃 현(chord) 길이, depth 미사용. `two_rows`: 앞열 좌→우 후 뒷열
+  (z=depth, 반 칸 지그재그 오프셋).
+- `members`가 actor 수와 다르면 `check` 오류(줄 번호 포함) +
+  eval `formation` lint 실패, 배치하지 않음.
+- 시간 환산 가정: 기본 bpm=120, 4박/마디(4/4) → 1박 0.5초, 1마디 2초.
+  `tempo bpm=N` 선언 또는 `over(..., bpm=N)`으로 덮어씀.
+- 교차 판정: 기하학적 경로 교차 쌍을 보고하고, 판정은 동기 샘플링
+  (40구간) 최소 거리 ≥ 몸통 지름 0.5m(반폭 0.25m×2, 검격 가정과 동일).
+  `paths=straight`는 정면 교차 시 실패, `paths=curve`는 이동자 순서대로
+  깊이(z) 레인 오프셋(sin 곡선, 레인 간격 0.6m, 최소 총 폭 0.8m라
+  2인 교체는 ±0.4m)을 적용해 분리한다. 곡선이어도 최소 거리를 못 지키면
+  실패로 보고한다(자동 회피 아님).
+- 간격 lint: 배치·도착 시점 최소 간격 ≥ `min_spacing`(기본 0.8m 가정).
+- 속도 lint: 전환 최대 속도 ≤ 2.0m/s 가정(`max_speed=` 덮어쓰기),
+  도착 오차 `arrival_error_m`는 해석적 배치라 0으로 보고.
+- 결과 JSON: `formation`(종류·슬롯·최종 대형), `transitions`(구간별
+  시간·교차 쌍·최소 거리·도착 오차·레인), `positions` 최종 위치.
+- 기본값 전부 가정값: spacing 1.2m, depth 1.0m, min_spacing 0.8m,
+  몸통 지름 0.5m, 레인 간격 0.6m, 최대 속도 2.0m/s, bpm 120.
+- 미구현: 포인트 안무 어휘(`all | hook_wave(...)`,
+  `line | shoulder_hold | wave(...)`)는 여전히 `unsupported`.
+  대형 배정은 선언 순서 고정이라 최근접 슬롯 재배정은 하지 않는다.
+
+테스트 실측 (test_formation.py, 2026-12-18): V자 5인 좌표
+(0,0)/(±1.2,1)/(±2.4,2), V→line 2마디=4.0초, 직선 교차 3쌍
+최소 거리 0.25m 실패 / 곡선 0.603m 통과, center_swap 4박=2.0초
+직선 최소 거리 0m 실패 / 곡선 0.535m 통과, 간격 0.5m 위반 검출,
+members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일하게 통과.

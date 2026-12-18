@@ -9,11 +9,11 @@ import math, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -303,6 +303,87 @@ def _params(s):
         except ValueError: out[k]=v.strip("'\"")
     return out
 
+# --- Formation vocabulary (group dance; kpop-formation skill grammar) ---
+# Formation plane is x-z (y up, z depth; smaller z = front, toward camera).
+# Slots are assigned in actor declaration order: slot i -> i-th actor.
+# All constants are assumptions, not measurements:
+#   default bpm 120 (1 beat = 0.5 s), 4 beats/bar (4/4), so 1 bar = 2 s.
+#   default spacing 1.2 m, depth 1.0 m, min_spacing lint floor 0.8 m.
+#   body diameter 0.5 m (= 2 x 0.25 m half-width, same as duel assumption)
+#   is the synchronized min-distance floor during a transition.
+#   paths=curve adds a depth (z) lane offset sin(pi*u) bump per mover;
+#   lanes are evenly spaced by 0.6 m in mover order, minimum total
+#   spread 0.8 m (so a 2-person swap gets +-0.4 m lanes).
+#   max transition speed 2.0 m/s (timing lint; override max_speed=).
+FORMATION_KINDS = {"v_shape", "line", "circle", "two_rows"}
+FORMATION_PATHS = {"straight", "curve"}
+DEFAULT_BPM = 120.0
+BEATS_PER_BAR = 4
+FORMATION_DEFAULT_SPACING = 1.2
+FORMATION_DEFAULT_DEPTH = 1.0
+FORMATION_MIN_SPACING = 0.8
+BODY_DIAMETER_M = 0.5
+LANE_STEP_M = 0.6
+LANE_MIN_SPREAD_M = 0.8
+MAX_TRANSITION_SPEED = 2.0
+
+def formation_slots(kind, members, spacing=FORMATION_DEFAULT_SPACING,
+                    depth=FORMATION_DEFAULT_DEPTH):
+    """Slot (x, z) list in assignment order for a formation kind.
+    v_shape: slot0 center front, then left/right pairs stepping back
+    (odd counts symmetric). line: left to right, same depth.
+    circle: slot0 front center, then around; spacing is the chord
+    between neighbours, depth unused. two_rows: front row left to
+    right, then back row (z=depth) offset half a slot (zigzag)."""
+    n = int(members)
+    if kind not in FORMATION_KINDS:
+        raise ValueError(f"unknown formation {kind}; known={sorted(FORMATION_KINDS)}")
+    if n < 1:
+        raise ValueError("formation members must be >= 1")
+    if kind == "v_shape":
+        slots = [(0.0, 0.0)]
+        for i in range(1, n):
+            rank = (i + 1) // 2
+            side = -1.0 if i % 2 == 1 else 1.0
+            slots.append((side * rank * spacing, rank * depth))
+        return slots
+    if kind == "line":
+        return [((i - (n - 1) / 2) * spacing, 0.0) for i in range(n)]
+    if kind == "circle":
+        if n == 1:
+            return [(0.0, 0.0)]
+        radius = spacing / (2 * math.sin(math.pi / n))
+        return [(radius * math.sin(2 * math.pi * i / n),
+                 -radius * math.cos(2 * math.pi * i / n)) for i in range(n)]
+    # two_rows
+    front = (n + 1) // 2
+    back = n - front
+    slots = [((j - (front - 1) / 2) * spacing, 0.0) for j in range(front)]
+    # back row centered; equal rows need an explicit half-slot offset,
+    # a shorter back row is already offset by centering
+    offset = spacing / 2 if back == front else 0.0
+    slots += [((j - (back - 1) / 2) * spacing + offset, depth)
+              for j in range(back)]
+    return slots
+
+def _segments_cross(p1, p2, p3, p4):
+    """Inclusive segment intersection in the x-z plane (shared
+    endpoints and collinear overlap count as crossing)."""
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    def on(o, a, b):  # a collinear with o-b and between them
+        return (min(o[0], b[0]) - 1e-9 <= a[0] <= max(o[0], b[0]) + 1e-9 and
+                min(o[1], b[1]) - 1e-9 <= a[1] <= max(o[1], b[1]) + 1e-9)
+    d1, d2 = cross(p3, p4, p1), cross(p3, p4, p2)
+    d3, d4 = cross(p1, p2, p3), cross(p1, p2, p4)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) \
+            and d1 and d2 and d3 and d4:
+        return True
+    return bool((abs(d1) < 1e-9 and on(p3, p1, p4)) or
+                (abs(d2) < 1e-9 and on(p3, p2, p4)) or
+                (abs(d3) < 1e-9 and on(p1, p3, p2)) or
+                (abs(d4) < 1e-9 and on(p1, p4, p2)))
+
 class Scene:
     def __init__(self):
         self.preset="realistic"; self.preset_explicit=False; self.overrides={}
@@ -321,6 +402,9 @@ class Scene:
         self.parse_errors=[]        # {line, text, reason}
         self.entity_lines={}
         self.duel=[]  # ordered dicts: strike/parry/pose actions
+        self.bpm=DEFAULT_BPM
+        self.formation=None    # dict(kind,members,spacing,depth,min_spacing,line,text)
+        self.formation_actions=[]  # transition/center_swap dicts, declaration order
 
 # Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
@@ -370,6 +454,44 @@ def parse(dsl):
             p=_params(m.group(4))
             sc.camera=dict(pos=(float(m.group(1)),float(m.group(2)),float(m.group(3))),
                            focus_m=p.get("focus"))
+            continue
+        m=re.match(r"tempo\s+(.*)",line)
+        if m:
+            p=_params(m.group(1))
+            try: sc.bpm=float(p.get("bpm", m.group(1).strip()))
+            except (TypeError,ValueError): sc.bpm=float("nan")
+            continue
+        m=re.match(r"formation\s+(\w+)(?:\((.*)\))?$",line)
+        if m:
+            p=_params(m.group(2) or "")
+            sc.formation=dict(kind=m.group(1),
+                members=int(p["members"]) if "members" in p else None,
+                spacing=float(p.get("spacing",FORMATION_DEFAULT_SPACING)),
+                depth=float(p.get("depth",FORMATION_DEFAULT_DEPTH)),
+                min_spacing=float(p.get("min_spacing",FORMATION_MIN_SPACING)),
+                line=lineno,text=line)
+            continue
+        m=re.match(r"over\((.*)\)\s+formation\s*\|\s*transition\((.*)\)$",line)
+        if m:
+            w=_params(m.group(1)); p=_params(m.group(2))
+            sc.formation_actions.append(dict(action="transition",
+                to=str(p.get("to","")), paths=str(p.get("paths","straight")),
+                bars=w.get("bars",p.get("bars")), beats=w.get("beats",p.get("beats")),
+                bpm=w.get("bpm",p.get("bpm")),
+                spacing=p.get("spacing"), depth=p.get("depth"),
+                members=int(p["members"]) if "members" in p else None,
+                max_speed=float(p.get("max_speed",MAX_TRANSITION_SPEED)),
+                line=lineno,text=line))
+            continue
+        m=re.match(r"center_swap\((.*)\)$",line)
+        if m:
+            p=_params(m.group(1))
+            sc.formation_actions.append(dict(action="center_swap",
+                **{"from":str(p.get("from","")), "to":str(p.get("to",""))},
+                paths=str(p.get("paths","straight")),
+                bars=p.get("bars"), beats=p.get("beats",4), bpm=p.get("bpm"),
+                max_speed=float(p.get("max_speed",MAX_TRANSITION_SPEED)),
+                line=lineno,text=line))
             continue
         m=re.match(r"(actor|prop)\s+(\w+)\s*=\s*(\w+)\((.*)\)",line)
         if m:
@@ -512,6 +634,41 @@ def check(dsl):
                 err(None,f"collide{sc.collide}",f"unknown entity {n}")
             elif sc.entities[n]["mass"] is None:
                 err(sc.entity_lines.get(n),n,"collide entity needs mass")
+    actors=[n for n,e in sc.entities.items() if e["kind"]=="actor"]
+    if not (sc.bpm>0):
+        err(None,"tempo",f"bpm must be > 0, got {sc.bpm}")
+    if sc.formation:
+        f=sc.formation
+        if f["kind"] not in FORMATION_KINDS:
+            err(f["line"],f["text"],f"unknown formation {f['kind']}; known={sorted(FORMATION_KINDS)}")
+        if f["members"] is not None and f["members"]!=len(actors):
+            err(f["line"],f["text"],
+                f"formation members={f['members']} but {len(actors)} actors declared {actors}")
+        if f["spacing"]<=0: err(f["line"],f["text"],"formation spacing must be > 0")
+        if f["depth"]<0: err(f["line"],f["text"],"formation depth must be >= 0")
+        if f["min_spacing"]<0: err(f["line"],f["text"],"formation min_spacing must be >= 0")
+    for act in sc.formation_actions:
+        if act["paths"] not in FORMATION_PATHS:
+            err(act["line"],act["text"],f"unknown paths {act['paths']}; known={sorted(FORMATION_PATHS)}")
+        dur=act["bars"] if act["bars"] is not None else act["beats"]
+        if dur is None or float(dur)<=0:
+            err(act["line"],act["text"],"transition/swap needs bars or beats > 0")
+        if act["bpm"] is not None and float(act["bpm"])<=0:
+            err(act["line"],act["text"],"bpm must be > 0")
+        if act["action"]=="transition":
+            if act["to"] not in FORMATION_KINDS:
+                err(act["line"],act["text"],f"unknown formation {act['to']}; known={sorted(FORMATION_KINDS)}")
+            if act.get("members") is not None and act["members"]!=len(actors):
+                err(act["line"],act["text"],
+                    f"transition members={act['members']} but {len(actors)} actors declared {actors}")
+            if not actors:
+                err(act["line"],act["text"],"transition with no actors declared")
+        else:  # center_swap
+            for n in (act["from"],act["to"]):
+                if n not in sc.entities:
+                    err(act["line"],act["text"],f"center_swap unknown entity {n}")
+            if act["from"]==act["to"]:
+                err(act["line"],act["text"],"center_swap from and to must differ")
     if not sc.entities:
         warnings.append(dict(line=None,text="",reason="no entities declared"))
     return dict(ok=not errors,errors=errors,warnings=warnings,
@@ -526,7 +683,9 @@ def check(dsl):
                                 strike_verbs=sorted(STRIKE_VERBS),
                                 parry_verbs=sorted(PARRY_VERBS),
                                 pose_verbs=sorted(POSE_VERBS),
-                                contact=sorted(CONTACT_PARAM)))
+                                contact=sorted(CONTACT_PARAM),
+                                formation=sorted(FORMATION_KINDS),
+                                formation_paths=sorted(FORMATION_PATHS)))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -614,6 +773,145 @@ def _evaluate_duel(sc,result,add,events):
     result["duel_actions"]=len(sc.duel)
 
 
+def _evaluate_formation(sc,result,add,events):
+    """Formation placement + transitions/center swaps. Mutates
+    result["positions"] (and entity pos for the initial placement, so a
+    combined duel reads formation x). Transitions/swaps run sequentially
+    in declaration order from the current tracked positions. Crossing
+    verdict: synchronized sampled min distance vs BODY_DIAMETER_M;
+    geometric segment crossings are reported alongside, so a straight
+    crossing that is time-separated (min distance kept) still passes,
+    while paths=curve depth lanes separate head-on crossings."""
+    actors=[n for n,e in sc.entities.items() if e["kind"]=="actor"]
+    if not sc.formation and not sc.formation_actions:
+        return
+    pos={n:(sc.entities[n]["pos"][0],sc.entities[n]["pos"][2]) for n in actors}
+    min_spacing=(sc.formation or {}).get("min_spacing",FORMATION_MIN_SPACING)
+    spacing=(sc.formation or {}).get("spacing",FORMATION_DEFAULT_SPACING)
+    depth=(sc.formation or {}).get("depth",FORMATION_DEFAULT_DEPTH)
+    current_kind=None
+    def spacing_lint(where):
+        worst=None
+        for i,a in enumerate(actors):
+            for b in actors[i+1:]:
+                d=math.dist(pos[a],pos[b])
+                if worst is None or d<worst[0]: worst=(d,a,b)
+        if worst:
+            add("spacing",worst[0]>=min_spacing-1e-9,
+                f"{where} min_spacing {worst[1]}-{worst[2]}={worst[0]:.3f}m floor={min_spacing}m")
+        return worst[0] if worst else None
+    if sc.formation:
+        f=sc.formation; current_kind=f["kind"]
+        members=f["members"] if f["members"] is not None else len(actors)
+        ok_kind=f["kind"] in FORMATION_KINDS
+        ok_members=members==len(actors)
+        add("formation",ok_kind and ok_members,
+            f"formation {f['kind']} members={members} actors={len(actors)}"
+            +("" if ok_kind else f" unknown kind, known={sorted(FORMATION_KINDS)}")
+            +("" if ok_members else " members/actor count mismatch, not placed"))
+        if ok_kind and ok_members:
+            slots=formation_slots(f["kind"],members,f["spacing"],f["depth"])
+            for name,(x,z) in zip(actors,slots):
+                pos[name]=(x,z)
+                y=sc.entities[name]["pos"][1]
+                sc.entities[name]["pos"]=(x,y,z)
+                result["positions"][name]=[x,y,z]
+            result["formation"]=dict(kind=f["kind"],members=members,
+                spacing=f["spacing"],depth=f["depth"],bpm=sc.bpm,
+                slots={n:[round(pos[n][0],3),round(pos[n][1],3)] for n in actors})
+            events.append(dict(t=0.0,type="formation",kind=f["kind"],
+                               members=members,spacing=f["spacing"],depth=f["depth"]))
+            spacing_lint(f"formation {f['kind']}")
+    t=0.0
+    for act in sc.formation_actions:
+        bpm=float(act["bpm"]) if act["bpm"] is not None else sc.bpm
+        beats=(float(act["bars"])*BEATS_PER_BAR if act["bars"] is not None
+               else float(act["beats"] or 0))
+        duration=beats*60.0/bpm if bpm>0 else 0.0
+        if act["action"]=="transition":
+            if act["to"] not in FORMATION_KINDS or not actors:
+                add("formation",False,f"transition to={act['to']} unknown or no actors")
+                continue
+            if act.get("members") is not None and act["members"]!=len(actors):
+                add("formation",False,
+                    f"transition members={act['members']} actors={len(actors)} mismatch, skipped")
+                continue
+            t_spacing=float(act["spacing"]) if act["spacing"] is not None else spacing
+            t_depth=float(act["depth"]) if act["depth"] is not None else depth
+            slots=formation_slots(act["to"],len(actors),t_spacing,t_depth)
+            targets=dict(zip(actors,slots)); movers=list(actors)
+            label=f"transition {current_kind or 'declared'}->{act['to']}"
+        else:  # center_swap
+            a,b=act["from"],act["to"]
+            if a not in pos or b not in pos or a==b:
+                add("formation",False,f"center_swap from={a} to={b} invalid, skipped")
+                continue
+            targets={a:pos[b],b:pos[a]}; movers=[a,b]
+            label=f"center_swap {a}<->{b}"
+        starts=dict(pos)
+        lanes={}
+        if act["paths"]=="curve" and len(movers)>1:
+            step=max(LANE_STEP_M,LANE_MIN_SPREAD_M/(len(movers)-1))
+            lanes={n:(rank-(len(movers)-1)/2)*step
+                   for rank,n in enumerate(movers)}
+        def at(name,u):
+            sx,sz=starts[name]
+            ex,ez=targets.get(name,(sx,sz))
+            return (sx+(ex-sx)*u,
+                    sz+(ez-sz)*u+lanes.get(name,0.0)*math.sin(math.pi*u))
+        crossings=[]
+        for i,a in enumerate(movers):
+            for b in movers[i+1:]:
+                if _segments_cross(starts[a],targets[a],starts[b],targets[b]):
+                    crossings.append([a,b])
+        samples=40; min_dist=None; min_pair=None
+        path_len={n:0.0 for n in movers}; prev={n:at(n,0.0) for n in actors}
+        for k in range(1,samples+1):
+            u=k/samples; cur={n:at(n,u) for n in actors}
+            for n in movers: path_len[n]+=math.dist(prev[n],cur[n])
+            for i,a in enumerate(actors):
+                for b in actors[i+1:]:
+                    d=math.dist(cur[a],cur[b])
+                    if min_dist is None or d<min_dist:
+                        min_dist,min_pair=d,[a,b]
+            prev=cur
+        for n in movers: pos[n]=targets[n]
+        arrival=max((math.dist(pos[n],targets[n]) for n in movers),default=0.0)
+        max_speed=max((path_len[n]/duration if duration>0 else float("inf")
+                       for n in movers),default=0.0)
+        ev=dict(t=round(t+duration,3),t0=round(t,3),type=act["action"],
+                label=label,paths=act["paths"],beats=beats,bpm=bpm,
+                duration_s=round(duration,3),crossings=crossings,
+                min_dist_m=round(min_dist,3) if min_dist is not None else None,
+                min_pair=min_pair,arrival_error_m=round(arrival,3),
+                max_speed_mps=round(max_speed,3),
+                lanes={n:round(v,3) for n,v in lanes.items()})
+        if act["action"]=="transition":
+            ev.update(**{"from":current_kind,"to":act["to"]})
+            current_kind=act["to"]; spacing,depth=t_spacing,t_depth
+        else:
+            ev.update(**{"from":act["from"],"to":act["to"]})
+        events.append(ev)
+        result.setdefault("transitions",[]).append(ev)
+        add("crossing",min_dist is None or min_dist>=BODY_DIAMETER_M-1e-9,
+            f"{label} paths={act['paths']} segment_crossings={len(crossings)} {crossings} "
+            f"min_dist={min_dist:.3f}m pair={min_pair} floor={BODY_DIAMETER_M}m"
+            if min_dist is not None else f"{label} single actor")
+        add("timing",duration>0 and max_speed<=act["max_speed"]+1e-9,
+            f"{label} duration={duration:.3f}s beats={beats:g} bpm={bpm:g} "
+            f"max_speed={max_speed:.3f}m/s limit={act['max_speed']}m/s "
+            f"arrival_error={arrival:.3f}m")
+        for n in actors:
+            y=sc.entities[n]["pos"][1]
+            result["positions"][n]=[round(pos[n][0],3),y,round(pos[n][1],3)]
+        spacing_lint(label)
+        t+=duration
+    if current_kind:
+        result.setdefault("formation",dict(kind=current_kind))
+        result["formation"]["final_kind"]=current_kind
+        result["formation"]["final_slots"]={
+            n:[round(pos[n][0],3),round(pos[n][1],3)] for n in actors}
+
 def evaluate(sc):
     style=resolve_style(sc.style)  # raises on unknown pack/easing/camera
     # explicit physics declaration wins over the style pack's physics dial
@@ -635,6 +933,7 @@ def evaluate(sc):
                                 "style":style,"morphology":morphology}
     def add(rule,ok,detail):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
+    _evaluate_formation(sc,result,add,events)
     for name,ent in sc.entities.items():
         if ent["locomotion"]=="fixed" and name in sc.moves:
             add("machine",False,f"{name} fixed-locomotion machine cannot move")

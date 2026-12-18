@@ -453,3 +453,39 @@ scene crash {
   렌더러 없는 데이터 패스이며 프록시 값은 실측이 아니다.
 - **check**: MCP 도구 `check(dsl)` 추가(도구 5개). 물리 실행·상태 변경 없이
   문법·의미 오류를 줄 번호와 함께 JSON 반환.
+
+## 13. 대형 문법 (formation, 2026-12-18 구현)
+
+kpop-formation 스킬의 목표 문법 중 대형 선언·전환·센터 교체를 구현했다.
+포인트 안무 어휘(`all | hook_wave`, `line | shoulder_hold | wave`)는
+범위 밖으로 여전히 `unsupported`다.
+
+- **좌표·배정**: 대형 평면 x-z(y 위, z 깊이, 작은 z가 앞). 슬롯은
+  actor 선언 순서대로 배정한다(슬롯 i → i번째 actor). 최근접 슬롯
+  재배정은 하지 않으므로 전환 교차가 생길 수 있고, 그 판정이 lint 몫이다.
+- **종류**: `v_shape`(센터 앞, 좌우 쌍 후퇴), `line`(좌→우 일렬),
+  `circle`(앞 중앙부터 둘레 순, spacing=이웃 현 길이, depth 미사용),
+  `two_rows`(앞열 후 뒷열 z=depth, 반 칸 지그재그).
+- **문법**: `tempo bpm=N`,
+  `formation 종류(members=N, spacing=N, depth=N, min_spacing=N)`,
+  `over(bars=N|beats=N[, bpm=N]) formation | transition(to=종류, paths=straight|curve)`,
+  `center_swap(from=이름, to=이름, beats=N, paths=straight|curve)`.
+  전환·교체는 선언 순서대로 순차 실행한다.
+- **시간 가정**: 기본 bpm 120, 4박/마디 → 1박 0.5초, 1마디 2초.
+- **교차 판정**: 기하학적 경로 교차 쌍을 보고하되 판정은 동기 샘플링
+  40구간 최소 거리 ≥ 몸통 지름 0.5m(반폭 0.25m 가정 재사용).
+  시간차로 분리된 직선 교차는 통과할 수 있다. `paths=curve`는
+  이동자 순서 깊이 레인(sin 곡선, 간격 0.6m, 최소 총 폭 0.8m)을
+  적용하지만 최소 거리를 못 지키면 그대로 실패 보고한다(자동 회피 아님).
+- **기타 lint**: `formation`(members 불일치·미지 종류, check도 줄 번호
+  오류), `spacing`(배치·도착 최소 간격 ≥ min_spacing 기본 0.8m),
+  `timing`(전환 최대 속도 ≤ 2.0m/s 가정). 도착 오차는 해석적 배치라
+  0으로 보고한다. 강도는 프리셋 표를 따른다(realistic error,
+  cinematic spacing/crossing warn, cartoon warn).
+- **가정 수치 전부**: spacing 1.2m, depth 1.0m, min_spacing 0.8m,
+  몸통 지름 0.5m, 레인 간격 0.6m, 최대 속도 2.0m/s, bpm 120, 4박/마디.
+  실측값이 아니다.
+- **검증**: `test_formation.py` — V자 5인 좌표, line/circle/two_rows
+  기하, V→line 직선 최소 거리 0.25m 실패/곡선 0.603m 통과,
+  center_swap 직선 0m 실패/곡선 0.535m 통과, 간격 위반, members
+  불일치. 기존 테스트 4종은 출력이 구현 전 기준선과 동일하게 통과.
