@@ -3,17 +3,22 @@
 Physics is computed in world coordinates (2D x-y, z is depth attribute only).
 Lens projection is applied only at frame/export time, never in physics.
 All default constants are assumptions, not measurements.
+evaluate() returns the common verdict/1 shape {schema:"verdict/1",
+tool:"choreo", passed, lint:[{rule,ok,severity,detail}],
+errors:[failed error lint], warnings:[failed warning lint]} plus
+scene fields. Severity follows SARIF 2.1.0 level
+(error|warning|note|none); "warn" is never emitted.
 """
 import hashlib, math, random, re
 
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn","crowd":"warn","axis":"error","palette":"warn","continuity":"error","composition":"warn"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warning","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warning","crowd":"warning","axis":"error","palette":"warning","continuity":"error","composition":"warning"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn","crowd":"warn","axis":"error","palette":"warn","continuity":"warn","composition":"warn"}),
+                      severity={"momentum":"warning","causality":"error","ground":"error","threshold":"warning","interference":"warning","penetration":"error","contact":"warning","timing":"error","machine":"error","formation":"error","spacing":"warning","crossing":"warning","battle":"warning","ranged":"warning","entanglement":"error","divergence":"warning","crowd":"warning","axis":"error","palette":"warning","continuity":"warning","composition":"warning"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn","crowd":"warn","axis":"warn","palette":"warn","continuity":"warn","composition":"warn"}),
+                      severity={"momentum":"warning","causality":"warning","ground":"warning","threshold":"warning","interference":"warning","penetration":"warning","contact":"warning","timing":"warning","machine":"warning","formation":"warning","spacing":"warning","crossing":"warning","battle":"warning","ranged":"warning","entanglement":"warning","divergence":"warning","crowd":"warning","axis":"warning","palette":"warning","continuity":"warning","composition":"warning"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -1748,7 +1753,7 @@ def _evaluate_sync(sc,result,add,events):
     Members = actors + expanded squad members, ring neighbours in
     declaration order. Active when a sync declaration exists or any
     member declares sync_strength/tolerance/jitter. Verdict lint rule
-    "divergence" (warn in every physics preset): worst member's peak
+    "divergence" (warning in every physics preset): worst member's peak
     |e|/tolerance over the horizon must stay <= 1."""
     members=[]
     for name,ent in sc.entities.items():
@@ -1960,7 +1965,8 @@ def evaluate(sc):
                        locomotion=e["locomotion"],joints=e["joints"],
                        scale=e["scale"],tools=tools.get(n,[]))
                 for n,e in sc.entities.items()}
-    lint=[]; events=[]; result={"preset":preset,"entities":list(sc.entities),
+    lint=[]; events=[]; result={"schema":"verdict/1","tool":"choreo",
+                                "preset":preset,"entities":list(sc.entities),
                                 "attachments":sc.attachments,"unsupported":sc.unsupported,
                                 "positions":{n:list(e["pos"]) for n,e in sc.entities.items()},
                                 "lens":sc.lens,"camera":sc.camera,
@@ -1981,13 +1987,13 @@ def evaluate(sc):
         _evaluate_duel(sc,result,add,events)
         result["events"]=sorted(events,key=lambda x:x["t"]); result["lint"]=lint
         result["passed"]=all(l["ok"] or l["severity"]!="error" for l in lint)
-        result["warnings"]=[l for l in lint if not l["ok"] and l["severity"]=="warn"]
+        result["warnings"]=[l for l in lint if not l["ok"] and l["severity"]=="warning"]
         result["errors"]=[l for l in lint if not l["ok"] and l["severity"]=="error"]
         return result
     if not sc.collide:
         result.update(events=events,lint=lint,
                       passed=all(l["ok"] or l["severity"]!="error" for l in lint),
-                      warnings=[l for l in lint if not l["ok"] and l["severity"]=="warn"],
+                      warnings=[l for l in lint if not l["ok"] and l["severity"]=="warning"],
                       errors=[l for l in lint if not l["ok"] and l["severity"]=="error"])
         return result
     a,b=sc.collide; ea,eb=sc.entities[a],sc.entities[b]
@@ -2072,6 +2078,6 @@ def evaluate(sc):
                 add("interference",False,"no contact; interference unresolvable")
     result["events"]=sorted(events,key=lambda x:x["t"]); result["lint"]=lint
     result["passed"]=all(l["ok"] or l["severity"]!="error" for l in lint)
-    result["warnings"]=[l for l in lint if not l["ok"] and l["severity"]=="warn"]
+    result["warnings"]=[l for l in lint if not l["ok"] and l["severity"]=="warning"]
     result["errors"]=[l for l in lint if not l["ok"] and l["severity"]=="error"]
     return result

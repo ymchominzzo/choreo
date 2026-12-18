@@ -116,8 +116,8 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 | 프리셋 | 반발계수 | 흔들림 임계 | 과장 배율 | 중력 | lint 강도 |
 |---|---|---|---|---|---|
 | realistic | 0.2 | 0.5 | 1.0 | 9.81 | 전부 error(차단) |
-| cinematic | 0.35 | 0.35 | 1.5 | 9.81 | 인과·지면 error, 나머지 warn |
-| cartoon | 0.6 | 0.15 | 3.0 | 7.0 | 전부 warn(통과) |
+| cinematic | 0.35 | 0.35 | 1.5 | 9.81 | 인과·지면 error, 나머지 warning |
+| cartoon | 0.6 | 0.15 | 3.0 | 7.0 | 전부 warning(통과) |
 
 개체별 `exaggerate` 배율이 프리셋 배율과 곱해짐. 임계 lint는 여유율(margin_ratio) 보고.
 전부 가정값이며 실측 아님.
@@ -130,7 +130,7 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 | B 조정 배치 realistic | FAIL·롤백. 인과·간섭 PASS, 임계만 0.999 여유율로 미발동 |
 | B 조정 + fish exaggerate=1.2 | PASS·커밋. 임계 여유율 1.199, 접촉 새 3.68s/줍기 3.70s, 착지 x=12.494m |
 | B 조정 cartoon | PASS. 임계 여유율 13.324, 착지 x=14.999m (중력·반발 차이) |
-| A 문서 배치 cartoon | PASS(warn). 인과 FAIL 3건이 경고로 강등돼 커밋됨 |
+| A 문서 배치 cartoon | PASS(warning). 인과 FAIL 3건이 경고로 강등돼 커밋됨 |
 | tx/inspect/export | 스냅샷·복원·목록, 상태 조회, JSON 파일 export 동작 확인 |
 
 기존 시뮬(sim.py)과 수치 일치: 상대속도 0.4997, 착지 12.494m, 접촉 3.68/3.70s.
@@ -225,6 +225,30 @@ members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일
 - 검격 동사에도 spear/axe/bow/cannon 사용 가능.
 - 테스트: test_battle.py (30v30 앞줄 10쌍, 창 타격 10·도끼 0, 일제사격 블록 10/20, 포격 반경 내 18/30).
 
+## 공통 스키마 (verdict/1)
+
+choreo·stillframe·canvaslint·framecheck가 같은 판정 스키마를 쓴다. `evaluate()` 결과:
+
+```json
+{"schema": "verdict/1", "tool": "choreo", "passed": true,
+ "lint": [{"rule": "divergence", "ok": false, "severity": "warning", "detail": "..."}],
+ "errors": [], "warnings": [{"rule": "divergence", "ok": false, "severity": "warning", "detail": "..."}],
+ "preset": "cinematic", "events": [], "unsupported": []}
+```
+
+- `lint[]` 항목: `{rule, ok, severity, detail, line?}`. `severity`는 SARIF 2.1.0 `level` 어휘(`error|warning|note|none`)만 쓰며, 과거의 `warn` 표기는 `warning`으로 통일했다(프리셋 내부값·출력·테스트 기대값 모두). `errors`/`warnings`는 실패한 lint 항목 목록이다.
+- 도구별 추가 필드(`preset`, `events`, `trajectory` 등)는 허용된다. 객체 형태는 MCP `outputSchema`/`structuredContent`에 그대로 실을 수 있는 JSON 객체다.
+- 팔레트 canonical(정지화면 쪽 도구들과 공유): `[{name?, hex: "#RRGGBB", share, colorspace}]`. hex는 CSS Color 4 hex(sRGB). 이름만 있는 선언은 hex 없이 보존하되 framecheck 인계 시 hex 필수임을 lint warning으로 알린다. `colorspace`는 이름 문자열 선언이며 기본 `srgb`, 모르면 `unknown` 명시·추측 금지.
+
+근거 출처:
+
+- severity 어휘: SARIF 2.1.0 `level` (`error|warning|note|none`) — https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
+- 판정 객체 형태: MCP `outputSchema`(JSON Schema 2020-12) + `structuredContent` 객체 — https://modelcontextprotocol.io/specification/2025-06-18/server/tools , https://json-schema.org/draft/2020-12/schema
+- 팔레트 hex: CSS Color 4 hex 표기(sRGB) — https://www.w3.org/TR/css-color-4/#hex-notation
+- 색공간은 이름 문자열로 선언하고 추측 금지, 모르면 `unknown` 명시 (ASWF Color Interop ID, ACES AMF 사이드카) — https://www.openworkflowgraph.org/color
+- OCIO config 버전 고정, 전 도구 동일 config가 단일 진실원 — https://divfx.tashitrieu.com/wiki/color-management/
+- 개발자 실무: ESLint JSON(ruleId/severity/line/message) + SARIF formatter 병행, CI 게이트는 exit code — https://www.rushis.com/sarif-the-universal-translator-for-code-scanners/
+
 ## License
 
 PolyForm Noncommercial License 1.0.0. Noncommercial use only.
@@ -272,7 +296,7 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 - 판정은 평균이 아니라 최악 개체: 전 구간 peak |e_i|/tolerance_i ≤ 1.
   RMS는 개체 수가 늘면 평균화돼 오히려 안정돼 보이지만, 대형이
   무너지는 건 가장 벗어난 한 명부터다. 임계 초과는 `divergence`
-  lint 경고(모든 물리 프리셋 warn, 차단 아님).
+  lint 경고(모든 물리 프리셋 warning, 차단 아님).
 - 노이즈는 개체별 시드 스트림(seed*100003+i)이라 5/24/60인 비교에서
   앞 개체들의 흔들림이 같게 유지된다(이웃 결합은 N에 따라 달라짐).
 - 결과 JSON `sync`: rms/max/peak, peak_ratio, first_exceed_beat,
@@ -314,7 +338,7 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 - 결과 JSON `crowds`: 층별 인원, 근경 쌍 수·간격(이완 전/후)·
   변위, 중경 셀 집계, 원경 밀도·흐름, 키/속도 분포 통계,
   색/소품 카운트, 클러스터 크기, 근경 표본 5명, checksum.
-  lint 규칙 `crowd`(전 프리셋 warn).
+  lint 규칙 `crowd`(전 프리셋 warning).
 
 테스트 실측 (test_crowd.py, 2026-12-18):
 - 좀비떼 3,000명(seed=1, 60x40m, 클러스터 24): 층 near 60 /

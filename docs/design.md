@@ -481,7 +481,7 @@ kpop-formation 스킬의 목표 문법 중 대형 선언·전환·센터 교체�
   오류), `spacing`(배치·도착 최소 간격 ≥ min_spacing 기본 0.8m),
   `timing`(전환 최대 속도 ≤ 2.0m/s 가정). 도착 오차는 해석적 배치라
   0으로 보고한다. 강도는 프리셋 표를 따른다(realistic error,
-  cinematic spacing/crossing warn, cartoon warn).
+  cinematic spacing/crossing warning, cartoon warning).
 - **가정 수치 전부**: spacing 1.2m, depth 1.0m, min_spacing 0.8m,
   몸통 지름 0.5m, 레인 간격 0.6m, 최대 속도 2.0m/s, bpm 120, 4박/마디.
   실측값이 아니다.

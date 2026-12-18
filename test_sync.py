@@ -50,7 +50,7 @@ if __name__ == "__main__":
                        actors(n, "sync preset=ensemble beats=64 tolerance=0.10\n"))
         assert tight[n]["passed"], tight[n]["errors"]
         assert any(l["rule"] == "divergence" and not l["ok"]
-                   and l["severity"] == "warn" for l in tight[n]["lint"])
+                   and l["severity"] == "warning" for l in tight[n]["lint"])
     firsts = [tight[n]["sync"]["first_exceed_beat"] for n in (5, 24, 60)]
     overs = [tight[n]["sync"]["over_beats"] for n in (5, 24, 60)]
     assert firsts[0] > firsts[1] > firsts[2], firsts
@@ -80,6 +80,12 @@ if __name__ == "__main__":
     # existing scenes are unchanged.
     plain = engine.evaluate(engine.parse(actors(3)))
     assert "sync" not in plain and plain["unsupported"] == []
+    # verdict/1 shape; severity vocabulary is SARIF level, never "warn".
+    assert plain["schema"] == "verdict/1" and plain["tool"] == "choreo"
+    assert all(l["severity"] in ("error", "warning", "note", "none")
+               for l in tight[60]["lint"])
+    assert tight[60]["warnings"] and all(
+        l["severity"] == "warning" for l in tight[60]["warnings"])
 
     # check(): vocabulary + range/preset errors with line numbers.
     chk = engine.check(actors(2, "sync preset=ensemble beats=64\n"))
