@@ -1,0 +1,107 @@
+# Choreo MCP 프로토타입
+
+동작 설계 언어 엔진의 MCP 서버 프로토타입. 설계: `../motion-lang-design-20261218.md`
+구현: Python + 공식 `mcp` 패키지 2.3.0 (`vendor/`에 로컬 설치, stdio 전송).
+선택 이유: 환경에서 설치·실행 검증됨. Node SDK는 검증하지 않음.
+
+## 실행
+
+```sh
+cd ~/workspace/proactivity/motion-mcp-prototype
+PYTHONPATH=./vendor python3 server.py        # MCP stdio 서버
+PYTHONPATH=./vendor python3 test_client.py   # MCP 클라이언트 테스트
+PYTHONPATH=./vendor python3 test_lens.py     # 렌즈 출력 층 테스트
+```
+
+MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
+(server.py가 vendor 경로를 스스로 추가하므로 PYTHONPATH 불필요).
+
+## 도구 4개
+
+| 도구 | 인자 | 역할 |
+|---|---|---|
+| `eval` | `dsl: str` | DSL 실행+lint. 차단 오류 시 롤백(committed=false) |
+| `inspect` | 없음 | 커밋된 씬 상태·이벤트·lint 조회 |
+| `tx` | `action=snapshot\|restore\|list`, `name` | 스냅샷 관리 |
+| `export` | `path` (선택), `lens` (선택) | 타임라인 JSON + 렌즈 투영 프레임 저장 또는 인라인 반환 |
+
+## DSL 부분집합 (실제 파싱되는 것만)
+
+```
+physics preset=realistic|cinematic|cartoon [restitution=N] [shake_threshold=N]
+lens wide24|standard35|tele85|fisheye   (또는 lens preset=.. focal_mm=N k1=N k2=N aperture=N)
+camera at(x,y,z) [focus=N]
+actor 이름 = 프리셋(mass=N, scale=N, exaggerate=N, z=N)
+prop  이름 = rigid(mass=N, break_at=N)
+attach(자식, 부모[.노드])
+이름 at(x,y[,z])
+over(a..b) 이름 | move(dir=+x|-x, speed=N)
+on collide(A, B) ->
+이름 | shake(from=impulse)
+이름 | jump_out(vy=N, vx_rel=N, height=N)
+이름 | reach(대상, window=N, run=true|false, speed=N)
+이름 | dive(target=대상, window=a..b, speed=N)
+```
+
+미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인, strike/block,
+gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, detach 단독 문법,
+3D 물리 연산(물리는 2D x-y, z는 깊이 속성), 파편 생성(break_check 이벤트만), 복수 충돌.
+
+## 렌즈 출력 층
+
+물리는 월드 좌표에서 계산하고, 렌즈는 export/프레임 출력 시에만 적용한다.
+왜곡 좌표계에서 물리 계산 금지(비선형이라 운동량 보존이 깨짐).
+투영: 월드 3D → 카메라 좌표(+z 시선, y 위) → 초점 정규화 → Brown-Conrady
+방사 왜곡(1+k1·r²+k2·r⁴) → 화면 픽셀. 센서 가정 36×20.25mm(풀프레임 16:9 크롭),
+이미지 1920×1080, 기본 카메라 (0,2,-20), 초점은 원점 거리.
+프레임 JSON 개체마다 `world`, `screen`, `blur_radius_px`(얇은 렌즈 근사 착란원),
+`depth_m`, `in_frame` 포함.
+
+| 프리셋 | 초점 | k1 | k2 | 조리개 |
+|---|---|---|---|---|
+| wide24 | 24mm | -0.18 | 0.04 | f/2.8 |
+| standard35 | 35mm | -0.05 | 0.01 | f/2.0 |
+| tele85 | 85mm | +0.01 | 0 | f/1.8 |
+| fisheye | 10mm | -0.45 | 0.10 | f/2.8 |
+
+전부 예시 가정값이며 실측 렌즈 데이터 아님. fisheye는 등거리 투영이 아니라
+강한 배럴 근사임.
+
+테스트 실측 (test_lens.py, 2026-12-18):
+- 물리 불변: DSL에 wide24/tele85/fisheye 선언해도 착지 t=3.198s, x=12.494m 동일
+- 같은 장면 착지 화면 좌표: wide24 [1661.0,652.2] 프레임 안, standard35
+  [2027.3,710.8] 밖, tele85 [3603.5,963.2] 밖, fisheye [1225.3,582.5] 안
+- 직선 궤적(y=4.4, x=-10..10) 최대 현 편차/현 길이: tele85 0.03%,
+  standard35 0.14%, wide24 0.53%, fisheye 1.44%
+- 심도 블러(standard35): 깊이 10m 0.82px, 20m(초점) 0px, 30m 0.27px, 50m 0.49px
+
+## 물리 다이얼
+
+| 프리셋 | 반발계수 | 흔들림 임계 | 과장 배율 | 중력 | lint 강도 |
+|---|---|---|---|---|---|
+| realistic | 0.2 | 0.5 | 1.0 | 9.81 | 전부 error(차단) |
+| cinematic | 0.35 | 0.35 | 1.5 | 9.81 | 인과·지면 error, 나머지 warn |
+| cartoon | 0.6 | 0.15 | 3.0 | 7.0 | 전부 warn(통과) |
+
+개체별 `exaggerate` 배율이 프리셋 배율과 곱해짐. 임계 lint는 여유율(margin_ratio) 보고.
+전부 가정값이며 실측 아님.
+
+## 테스트 결과 (2026-12-18, test_client.py 실측)
+
+| 케이스 | 결과 |
+|---|---|
+| A 문서 배치 realistic | FAIL·롤백. 임계 0.4997<0.5 미발동, reach 거리 6.49m 불가, 새 요격 불가 |
+| B 조정 배치 realistic | FAIL·롤백. 인과·간섭 PASS, 임계만 0.999 여유율로 미발동 |
+| B 조정 + fish exaggerate=1.2 | PASS·커밋. 임계 여유율 1.199, 접촉 새 3.68s/줍기 3.70s, 착지 x=12.494m |
+| B 조정 cartoon | PASS. 임계 여유율 13.324, 착지 x=14.999m (중력·반발 차이) |
+| A 문서 배치 cartoon | PASS(warn). 인과 FAIL 3건이 경고로 강등돼 커밋됨 |
+| tx/inspect/export | 스냅샷·복원·목록, 상태 조회, JSON 파일 export 동작 확인 |
+
+기존 시뮬(sim.py)과 수치 일치: 상대속도 0.4997, 착지 12.494m, 접촉 3.68/3.70s.
+
+## 한계
+
+- 2D 근사, 단일 충돌, 골격 없음(개체 점 질량). 연출용 근사이며 정밀 물리 아님
+- 전파 계수·임계값·프리셋 수치는 전부 가정값
+- 스키마 토큰 수 미측정 (설계 목표 1,000 이내, 검증 안 함)
+- GitHub 공개·배포 안 함 (로컬 프로토타입)
