@@ -15,6 +15,7 @@ PYTHONPATH=./vendor python3 test_machine_style.py  # 기계/스타일/프리비�
 python3 test_duel.py       # 검격 어휘 테스트 (vendor 불필요)
 python3 test_formation.py  # 대형(formation) 문법 테스트 (vendor 불필요)
 python3 test_multi.py      # 다중 얽힘(쌍검/1대2/3인전) 테스트 (vendor 불필요)
+python3 test_sync.py       # 동기화·발산 모델 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -65,6 +66,9 @@ tempo bpm=N
 formation v_shape|line|circle|two_rows(members=N, spacing=N, depth=N, min_spacing=N)
 over(bars=N|beats=N[, bpm=N]) formation | transition(to=v_shape|line|circle|two_rows, paths=straight|curve)
 center_swap(from=이름, to=이름, beats=N, paths=straight|curve)
+sync preset=ensemble|battle [strength=N] [coupling=N] [jitter=N] [tolerance=N] [beats=N] [seed=N]
+actor 이름 = 프리셋(..., sync_strength=N, tolerance=N, jitter=N)  # 개체별 오차 허용치·동기화 강도
+squad 이름(..., sync_strength=N, tolerance=N, jitter=N)
 ```
 
 미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
@@ -238,3 +242,43 @@ Commercial use is permitted only with prior written permission from the copyrigh
 양손 방어면 둘 다 parried. 1대2 연쇄 블록 접촉 간격 0.45s 통과,
 0.08s 실패(관통 0.300m), 같은 간격 다른 손이면 통과.
 3인전 표적 전환+교차 궤적 2쌍 통과.
+
+## 동기화·발산 모델 (2026-12-18 구현)
+
+의도적으로 맞춘 군무와 의도치 않게 달라지는 발산은 개체 수가 늘수록
+갈린다. 개체마다 의도 위치에서의 편차 벡터 e(m)를 두고 박자마다:
+
+```
+e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
+       + coupling * (이웃 평균 - e_i)        # 이웃을 보고 맞춤 (링 순서)
+       + jitter_i 노이즈 (가우스, σ=jitter_i m/박)
+```
+
+- 선언: `sync preset=ensemble|battle [strength=] [coupling=] [jitter=]
+  [tolerance=] [beats=] [seed=]`. 개체별 덮어쓰기는 actor/squad의
+  `sync_strength=`·`tolerance=`·`jitter=`. sync 선언이 없고 개체별
+  파라미터도 없으면 모델은 꺼져 있어 기존 장면 결과가 바뀌지 않는다.
+- 프리셋(전부 가정값): ensemble(군무) strength 0.30, coupling 0.20,
+  jitter 0.03m/박, tolerance 0.20m. battle(전투) strength 0.02,
+  coupling 0.05, jitter 0.06m/박, tolerance 0.80m. 기본 beats=32.
+- 판정은 평균이 아니라 최악 개체: 전 구간 peak |e_i|/tolerance_i ≤ 1.
+  RMS는 개체 수가 늘면 평균화돼 오히려 안정돼 보이지만, 대형이
+  무너지는 건 가장 벗어난 한 명부터다. 임계 초과는 `divergence`
+  lint 경고(모든 물리 프리셋 warn, 차단 아님).
+- 노이즈는 개체별 시드 스트림(seed*100003+i)이라 5/24/60인 비교에서
+  앞 개체들의 흔들림이 같게 유지된다(이웃 결합은 N에 따라 달라짐).
+- 결과 JSON `sync`: rms/max/peak, peak_ratio, first_exceed_beat,
+  over_beats, 구간 series, 허용치 비율 기준 worst 5.
+
+테스트 실측 (test_sync.py, 2026-12-18, 64박, seed=1):
+- ensemble peak 편차: 5인 0.121m → 24인 0.128m → 60인 0.133m
+  (tolerance 0.20m, peak_ratio 0.606/0.640/0.664, 초과 없음).
+  RMS는 0.046/0.045/0.050m로 거의 그대로다.
+- tolerance를 0.10m로 조이면 첫 초과 박자 33 → 2 → 1박,
+  초과 박자 수 2/64 → 25/64 → 46/64. 같은 동기화 강도라도
+  개체가 많을수록 임계는 일찍, 자주 깨진다.
+- battle 60인(30+30 부대): rms 0.252m, peak 0.735m,
+  peak_ratio 0.919 (tolerance 0.80m 안). 절대 발산은 ensemble
+  60인의 5배 이상이지만 전투 허용치 안이다.
+- 개체별 덮어쓰기: sync_strength=0, tolerance=0.05인 한 명이
+  peak_ratio 2.593으로 최악 개체가 되고 4박부터 초과한다.

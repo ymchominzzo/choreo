@@ -4,16 +4,16 @@ Physics is computed in world coordinates (2D x-y, z is depth attribute only).
 Lens projection is applied only at frame/export time, never in physics.
 All default constants are assumptions, not measurements.
 """
-import math, re
+import math, random, re
 
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -384,6 +384,27 @@ def _segments_cross(p1, p2, p3, p4):
                 (abs(d3) < 1e-9 and on(p1, p3, p2)) or
                 (abs(d4) < 1e-9 and on(p1, p4, p2)))
 
+# --- Synchronization / divergence model (2026-12-18) ---
+# Intentional sync vs emergent divergence as entity count grows.
+# Each member carries a 2D deviation vector e (metres from its intended
+# slot/phase point). Per beat:
+#   e_i += -strength_i * e_i                      (anchor pull: beat/slot)
+#          + coupling * (neighbour_mean - e_i)     (watching neighbours)
+#          + jitter_i noise (gauss, sigma=jitter_i metres/beat)
+# Neighbours are ring-adjacent in declaration order. Noise streams are
+# seeded per entity (seed*100003+i) so comparing N=5/24/60 keeps the
+# first entities' jitter comparable; coupling still changes with N.
+# Divergence verdict is on the worst member (max |e_i| / tolerance_i):
+# RMS averages out as N grows, the worst entity does not. All preset
+# numbers are assumptions, not measurements.
+#   ensemble (group dance): strong anchor, tight tolerance.
+#   battle: weak anchor, loose tolerance, divergence allowed.
+SYNC_PRESETS = {
+    "ensemble": dict(strength=0.30, coupling=0.20, jitter=0.03, tolerance=0.20),
+    "battle":   dict(strength=0.02, coupling=0.05, jitter=0.06, tolerance=0.80),
+}
+DEFAULT_SYNC_BEATS = 32
+
 class Scene:
     def __init__(self):
         self.preset="realistic"; self.preset_explicit=False; self.overrides={}
@@ -407,6 +428,7 @@ class Scene:
         self.formation_actions=[]  # transition/center_swap dicts, declaration order
         self.squads={}  # name -> dict(members,rows,spacing,depth,x,z,weapon,shield,line,text)
         self.battles=[]  # clash/volley/cannon dicts
+        self.sync=None  # dict(preset,strength,coupling,jitter,tolerance,beats,seed,line,text)
 
 # Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
@@ -518,6 +540,22 @@ def parse(dsl):
                 max_speed=float(p.get("max_speed",MAX_TRANSITION_SPEED)),
                 line=lineno,text=line))
             continue
+        m=re.match(r"sync\s+(.*)",line)
+        if m:
+            rest=m.group(1).strip()
+            # sync params are space- or comma-separated key=value
+            p={}
+            for k,v in re.findall(r"(\w+)\s*=\s*([^\s,\)]+)",rest):
+                try: p[k]=float(v)
+                except ValueError: p[k]=v
+            bare=rest.split()[0] if rest else ""
+            preset=str(p.get("preset", bare if "=" not in bare else "ensemble"))
+            sc.sync=dict(preset=preset,
+                strength=p.get("strength"), coupling=p.get("coupling"),
+                jitter=p.get("jitter"), tolerance=p.get("tolerance"),
+                beats=p.get("beats"), seed=p.get("seed"),
+                line=lineno,text=line)
+            continue
         m=re.match(r"squad\s+(\w+)\((.*)\)$",line)
         if m:
             p=_params(m.group(2))
@@ -531,6 +569,8 @@ def parse(dsl):
                 spacing=float(p.get("spacing",1.0)),depth=float(p.get("depth",1.0)),
                 x=float(p.get("x",0.0)),z=float(p.get("z",0.0)),weapon=weapon,
                 shield=str(p.get("shield","false")).lower()=="true",
+                sync_strength=p.get("sync_strength"), tolerance=p.get("tolerance"),
+                jitter=p.get("jitter"),
                 facing=float(p.get("facing",1)),line=lineno,text=line)
             continue
         m=re.match(r"(clash|volley|bombard)\((.*)\)$",line)
@@ -576,7 +616,9 @@ def parse(dsl):
                 joints=int(p.get("joints",base.get("joints",0))),
                 mass=p.get("mass"),scale=p.get("scale",1.0),
                 exaggerate=p.get("exaggerate",1.0),break_at=p.get("break_at"),
-                pos=(0.0,0.0,p.get("z",0.0)),vel=0.0)
+                pos=(0.0,0.0,p.get("z",0.0)),vel=0.0,
+                sync_strength=p.get("sync_strength"),tolerance=p.get("tolerance"),
+                jitter=p.get("jitter"))
             continue
         m=re.match(r"attach\((\w+),\s*(\w+)(?:\.[\w.]+)?\)",line)
         if m: sc.attachments.append((m.group(1),m.group(2))); continue
@@ -734,6 +776,33 @@ def check(dsl):
         if bt["a"]==bt["b"]: err(bt["line"],bt["text"],"battle squads must differ")
         if bt["weapon"] and bt["weapon"] not in WEAPONS:
             err(bt["line"],bt["text"],f"unknown weapon {bt['weapon']}")
+    def _sync_range(line,text,label,val,lo,hi,lo_open=False):
+        if val is None: return
+        v=float(val)
+        bad=(v<=lo if lo_open else v<lo) or (hi is not None and v>hi)
+        if bad:
+            err(line,text,f"{label}={val} out of range "
+                f"{'(' if lo_open else '['}{lo},{hi if hi is not None else 'inf'}]")
+    if sc.sync:
+        sy=sc.sync
+        if sy["preset"] not in SYNC_PRESETS:
+            err(sy["line"],sy["text"],
+                f"unknown sync preset {sy['preset']}; known={sorted(SYNC_PRESETS)}")
+        _sync_range(sy["line"],sy["text"],"sync strength",sy["strength"],0,1)
+        _sync_range(sy["line"],sy["text"],"sync coupling",sy["coupling"],0,1)
+        _sync_range(sy["line"],sy["text"],"sync jitter",sy["jitter"],0,None)
+        _sync_range(sy["line"],sy["text"],"sync tolerance",sy["tolerance"],0,None,True)
+        if sy["beats"] is not None and (float(sy["beats"])<1 or float(sy["beats"])!=int(float(sy["beats"]))):
+            err(sy["line"],sy["text"],f"sync beats must be a positive integer, got {sy['beats']}")
+    for name,ent in sc.entities.items():
+        ln=sc.entity_lines.get(name)
+        _sync_range(ln,name,"sync_strength",ent.get("sync_strength"),0,1)
+        _sync_range(ln,name,"tolerance",ent.get("tolerance"),0,None,True)
+        _sync_range(ln,name,"jitter",ent.get("jitter"),0,None)
+    for name,sq in sc.squads.items():
+        _sync_range(sq["line"],sq["text"],"sync_strength",sq.get("sync_strength"),0,1)
+        _sync_range(sq["line"],sq["text"],"tolerance",sq.get("tolerance"),0,None,True)
+        _sync_range(sq["line"],sq["text"],"jitter",sq.get("jitter"),0,None)
     if not sc.entities and not sc.squads:
         warnings.append(dict(line=None,text="",reason="no entities declared"))
     return dict(ok=not errors,errors=errors,warnings=warnings,
@@ -752,7 +821,10 @@ def check(dsl):
                                 formation=sorted(FORMATION_KINDS),
                                 formation_paths=sorted(FORMATION_PATHS),weapons=sorted(WEAPONS),
                                 hands=sorted(HANDS),switch_verbs=["switch_target"],
-                                battle_actions=["clash","volley","bombard"]))
+                                battle_actions=["clash","volley","bombard"],
+                                sync_presets=sorted(SYNC_PRESETS),
+                                sync_params=["strength","coupling","jitter",
+                                             "tolerance","beats","seed"]))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -1228,6 +1300,101 @@ def _evaluate_battle(sc,result,add,events):
             t=ev["t"]
 
 
+def _evaluate_sync(sc,result,add,events):
+    """Synchronization/divergence simulation (see SYNC_PRESETS note).
+    Members = actors + expanded squad members, ring neighbours in
+    declaration order. Active when a sync declaration exists or any
+    member declares sync_strength/tolerance/jitter. Verdict lint rule
+    "divergence" (warn in every physics preset): worst member's peak
+    |e|/tolerance over the horizon must stay <= 1."""
+    members=[]
+    for name,ent in sc.entities.items():
+        if ent["kind"]=="actor":
+            members.append(dict(name=name,strength=ent.get("sync_strength"),
+                                tolerance=ent.get("tolerance"),jitter=ent.get("jitter")))
+    for name,sq in sc.squads.items():
+        for i in range(sq["members"]):
+            members.append(dict(name=f"{name}#{i}",strength=sq.get("sync_strength"),
+                                tolerance=sq.get("tolerance"),jitter=sq.get("jitter")))
+    declared=sc.sync is not None or any(
+        m["strength"] is not None or m["tolerance"] is not None or m["jitter"] is not None
+        for m in members)
+    if not declared or not members:
+        return
+    sy=sc.sync or dict(preset="ensemble",strength=None,coupling=None,jitter=None,
+                       tolerance=None,beats=None,seed=None)
+    if sy["preset"] not in SYNC_PRESETS:
+        add("divergence",False,f"unknown sync preset {sy['preset']}; known={sorted(SYNC_PRESETS)}")
+        return
+    base=dict(SYNC_PRESETS[sy["preset"]])
+    for k in ("strength","coupling","jitter","tolerance"):
+        if sy.get(k) is not None: base[k]=float(sy[k])
+    beats=int(float(sy["beats"])) if sy.get("beats") is not None else DEFAULT_SYNC_BEATS
+    seed=int(float(sy["seed"])) if sy.get("seed") is not None else 1
+    for m in members:
+        m["strength"]=float(m["strength"]) if m["strength"] is not None else base["strength"]
+        m["tolerance"]=float(m["tolerance"]) if m["tolerance"] is not None else base["tolerance"]
+        m["jitter"]=float(m["jitter"]) if m["jitter"] is not None else base["jitter"]
+    bad=[m["name"] for m in members
+         if not (0<=m["strength"]<=1) or m["tolerance"]<=0 or m["jitter"]<0]
+    if bad or beats<1 or not (0<=base["coupling"]<=1):
+        add("divergence",False,f"sync params out of range members={bad} beats={beats} coupling={base['coupling']}")
+        return
+    n=len(members); coupling=base["coupling"]
+    rngs=[random.Random(seed*100003+i) for i in range(n)]
+    e=[[0.0,0.0] for _ in range(n)]
+    series=[]; peak_ratio=0.0; peak_m=0.0; peak_beat=0
+    first_exceed=None; over_beats=0; peak_rms=0.0; peak_rms_beat=0
+    sample_every=max(1,beats//8)
+    for b in range(1,beats+1):
+        old=[x[:] for x in e]
+        for i,m in enumerate(members):
+            nb=[old[(i-1)%n],old[(i+1)%n]] if n>2 else ([old[(i+1)%n]] if n==2 else [])
+            for ax in range(2):
+                pull=-m["strength"]*old[i][ax]
+                if nb:
+                    pull+=coupling*(sum(x[ax] for x in nb)/len(nb)-old[i][ax])
+                e[i][ax]=old[i][ax]+pull+rngs[i].gauss(0.0,m["jitter"])
+        mags=[math.hypot(*x) for x in e]
+        ratios=[mags[i]/members[i]["tolerance"] for i in range(n)]
+        rms=math.sqrt(sum(x*x for x in mags)/n)
+        if max(ratios)>peak_ratio: peak_ratio,peak_beat=max(ratios),b
+        peak_m=max(peak_m,max(mags))
+        if rms>peak_rms: peak_rms,peak_rms_beat=rms,b
+        if max(ratios)>1.0:
+            over_beats+=1
+            if first_exceed is None: first_exceed=b
+        if b%sample_every==0 or b==beats:
+            series.append(dict(beat=b,rms_m=round(rms,4),max_m=round(max(mags),4),
+                               over=sum(1 for r in ratios if r>1.0)))
+    mags=[math.hypot(*x) for x in e]
+    rms=math.sqrt(sum(x*x for x in mags)/n)
+    worst=sorted(range(n),key=lambda i:-mags[i]/members[i]["tolerance"])[:5]
+    beat_s=60.0/sc.bpm if sc.bpm>0 else 0.5
+    info=dict(preset=sy["preset"],members=n,beats=beats,seed=seed,
+              strength=base["strength"],coupling=coupling,
+              jitter=base["jitter"],tolerance=base["tolerance"],
+              rms_m=round(rms,4),max_m=round(max(mags),4),
+              peak_m=round(peak_m,4),peak_ratio=round(peak_ratio,3),
+              peak_beat=peak_beat,first_exceed_beat=first_exceed,
+              over_beats=over_beats,
+              over_final=sum(1 for i in range(n) if mags[i]>members[i]["tolerance"]),
+              rms_growth_m_per_beat=round(peak_rms/peak_rms_beat,4) if peak_rms_beat else 0.0,
+              series=series,
+              worst=[dict(name=members[i]["name"],deviation_m=round(mags[i],4),
+                          tolerance=members[i]["tolerance"],
+                          ratio=round(mags[i]/members[i]["tolerance"],3),
+                          strength=members[i]["strength"]) for i in worst])
+    result["sync"]=info
+    events.append(dict(t=round(beats*beat_s,3),type="sync",preset=sy["preset"],
+                       members=n,beats=beats,rms_m=info["rms_m"],max_m=info["max_m"],
+                       peak_ratio=info["peak_ratio"],first_exceed_beat=first_exceed))
+    add("divergence",peak_ratio<=1.0,
+        f"sync {sy['preset']} members={n} beats={beats} strength={base['strength']} "
+        f"coupling={coupling} jitter={base['jitter']} tolerance={base['tolerance']}m "
+        f"rms={rms:.3f}m max={max(mags):.3f}m peak={peak_m:.3f}m@{peak_beat} "
+        f"peak_ratio={peak_ratio:.3f} first_exceed_beat={first_exceed} over_beats={over_beats}/{beats}")
+
 def evaluate(sc):
     style=resolve_style(sc.style)  # raises on unknown pack/easing/camera
     # explicit physics declaration wins over the style pack's physics dial
@@ -1251,6 +1418,7 @@ def evaluate(sc):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
     _evaluate_formation(sc,result,add,events)
     _evaluate_battle(sc,result,add,events)
+    _evaluate_sync(sc,result,add,events)
     for name,ent in sc.entities.items():
         if ent["locomotion"]=="fixed" and name in sc.moves:
             add("machine",False,f"{name} fixed-locomotion machine cannot move")

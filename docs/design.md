@@ -495,3 +495,23 @@ kpop-formation 스킬의 목표 문법 중 대형 선언·전환·센터 교체�
 전원 개별 공방은 하지 않는다. 간격 검사만 전쌍(O(n^2), 60명 1770쌍).
 활은 포물선 프록시, 대포는 착탄 반경 집계와 파편 운동량 보존 검사.
 수치는 전부 가정 상수다.
+
+## 동기화·발산 모델 (2026-12-18 구현)
+
+의도적 동기화(대형·박자)와 의도치 않은 발산(개체별 미세 오차 누적)은
+개체 수가 늘수록 다르게 움직인다. 개체마다 의도 위치 편차 벡터
+e(m)를 두고 박자마다 기준점 복원(-strength·e), 이웃 결합
+(coupling·(이웃 평균-e), 링 순서), 흔들림 노이즈(가우스 σ=jitter)를
+적용한다. 문법: `sync preset=ensemble|battle [strength=] [coupling=]
+[jitter=] [tolerance=] [beats=] [seed=]`, 개체별 덮어쓰기는
+actor/squad의 `sync_strength=`·`tolerance=`·`jitter=`.
+
+- 프리셋(가정값): ensemble(군무) strength 0.30/coupling 0.20/
+  jitter 0.03/tolerance 0.20m, battle(전투) 0.02/0.05/0.06/0.80m.
+- 판정은 RMS가 아니라 최악 개체 peak |e_i|/tolerance_i ≤ 1.
+  RMS는 N이 늘면 평균화되지만 대형 붕괴는 최악 개체부터 온다.
+  초과는 `divergence` lint 경고(차단 아님).
+- 노이즈는 개체별 시드 스트림이라 N 비교가 공정하다.
+- 실측(test_sync.py, 64박): ensemble peak 5인 0.121m→24인
+  0.128m→60인 0.133m, tolerance 0.10m에서 첫 초과 33→2→1박,
+  초과 박자 2→25→46/64. battle 60인 peak 0.735m, 허용치 안.
