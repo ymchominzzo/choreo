@@ -4,16 +4,16 @@ Physics is computed in world coordinates (2D x-y, z is depth attribute only).
 Lens projection is applied only at frame/export time, never in physics.
 All default constants are assumptions, not measurements.
 """
-import math, random, re
+import hashlib, math, random, re
 
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn","crowd":"warn"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn","crowd":"warn"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn","crowd":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -405,6 +405,70 @@ SYNC_PRESETS = {
 }
 DEFAULT_SYNC_BEATS = 32
 
+# --- Crowd LOD + non-uniform variant sampling (2026-12-18) ---
+# One template, thousands of instances. Variants are sampled from
+# non-uniform distributions (truncated normal height/speed, weighted
+# colour/prop choice, clustered positions) with a fixed seed, so the
+# same declaration reproduces the same crowd. Judgement cost is tiered
+# by perceived detail, not by headcount:
+#   near (default cap 60, the moving entities a viewer can track):
+#     individual variants + all-pairs spacing inside the tier only.
+#   mid (default cap 9x near): cluster aggregates (count, mean
+#     height/speed, density), no individual spacing.
+#   far (the rest): density + mean flow only.
+# Tier assignment is by distance from the camera (declared camera x,z,
+# else a point in front of the crowd area), nearest first, so tier
+# sizes follow automatically from members/near_cap/mid_cap. Sampling
+# itself is O(n); the only all-pairs term is inside near (60 -> 1770).
+# All distribution defaults are assumptions, not measurements.
+CROWD_NEAR_CAP = 60
+CROWD_MID_FACTOR = 9
+CROWD_DEFAULTS = dict(template="biped", seed=1, width=60.0, depth=40.0,
+                      x=0.0, z=0.0, clusters=24, cluster_spread=3.0,
+                      height_mean=1.70, height_sd=0.08,
+                      speed_mean=1.1, speed_sd=0.35, flow_deg=0.0,
+                      colors="gray:5|brown:3|black:2|red:1",
+                      props="none:7|bag:2|hat:1")
+CROWD_HEIGHT_CLAMP = (1.2, 2.1)
+CROWD_SPEED_CLAMP = (0.1, 3.0)
+
+def _weighted_spec(spec):
+    """'gray:5|brown:3' -> [(name, weight), ...]; ValueError if malformed."""
+    out = []
+    for part in str(spec).split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            name, w = part.rsplit(":", 1)
+            w = float(w)
+        else:
+            name, w = part, 1.0
+        if not name.strip() or w <= 0:
+            raise ValueError(f"bad weighted item {part!r}")
+        out.append((name.strip(), w))
+    if not out:
+        raise ValueError("empty weighted spec")
+    return out
+
+def _trunc_gauss(rng, mean, sd, lo, hi):
+    """Normal sample clamped to [lo, hi]; returns (value, was_clamped)."""
+    if sd <= 0:
+        return min(max(mean, lo), hi), not (lo <= mean <= hi)
+    v = rng.gauss(mean, sd)
+    c = min(max(v, lo), hi)
+    return c, c != v
+
+def _stats(vals):
+    n = len(vals)
+    if not n:
+        return dict(n=0)
+    mean = sum(vals) / n
+    var = sum((v - mean) ** 2 for v in vals) / n
+    return dict(n=n, mean=round(mean, 4), sd=round(math.sqrt(var), 4),
+                min=round(min(vals), 4), max=round(max(vals), 4))
+
+
 class Scene:
     def __init__(self):
         self.preset="realistic"; self.preset_explicit=False; self.overrides={}
@@ -429,6 +493,7 @@ class Scene:
         self.squads={}  # name -> dict(members,rows,spacing,depth,x,z,weapon,shield,line,text)
         self.battles=[]  # clash/volley/cannon dicts
         self.sync=None  # dict(preset,strength,coupling,jitter,tolerance,beats,seed,line,text)
+        self.crowds={}  # name -> crowd declaration dict (LOD tiers + variant distributions)
 
 # Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
@@ -554,6 +619,33 @@ def parse(dsl):
                 strength=p.get("strength"), coupling=p.get("coupling"),
                 jitter=p.get("jitter"), tolerance=p.get("tolerance"),
                 beats=p.get("beats"), seed=p.get("seed"),
+                line=lineno,text=line)
+            continue
+        m=re.match(r"crowd\s+(\w+)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2)); name=m.group(1)
+            if name in sc.crowds:
+                sc.parse_errors.append(dict(line=lineno,text=line,reason=f"duplicate crowd {name}"))
+            near_cap=int(p.get("near_cap",p.get("near",CROWD_NEAR_CAP)))
+            sc.crowds[name]=dict(
+                members=int(p.get("members",100)),
+                template=str(p.get("template",CROWD_DEFAULTS["template"])),
+                seed=int(p.get("seed",CROWD_DEFAULTS["seed"])),
+                near_cap=near_cap,
+                mid_cap=int(p.get("mid_cap",p.get("mid",CROWD_MID_FACTOR*near_cap))),
+                width=float(p.get("width",CROWD_DEFAULTS["width"])),
+                depth=float(p.get("depth",CROWD_DEFAULTS["depth"])),
+                x=float(p.get("x",CROWD_DEFAULTS["x"])),
+                z=float(p.get("z",CROWD_DEFAULTS["z"])),
+                clusters=int(p.get("clusters",CROWD_DEFAULTS["clusters"])),
+                cluster_spread=float(p.get("cluster_spread",CROWD_DEFAULTS["cluster_spread"])),
+                height_mean=float(p.get("height_mean",CROWD_DEFAULTS["height_mean"])),
+                height_sd=float(p.get("height_sd",CROWD_DEFAULTS["height_sd"])),
+                speed_mean=float(p.get("speed_mean",CROWD_DEFAULTS["speed_mean"])),
+                speed_sd=float(p.get("speed_sd",CROWD_DEFAULTS["speed_sd"])),
+                flow_deg=float(p.get("flow_deg",CROWD_DEFAULTS["flow_deg"])),
+                colors=str(p.get("colors",CROWD_DEFAULTS["colors"])),
+                props=str(p.get("props",CROWD_DEFAULTS["props"])),
                 line=lineno,text=line)
             continue
         m=re.match(r"squad\s+(\w+)\((.*)\)$",line)
@@ -770,6 +862,20 @@ def check(dsl):
         if sq["members"]<1: err(sq["line"],sq["text"],"squad members must be >= 1")
         if sq["rows"]<1 or sq["rows"]>sq["members"]: err(sq["line"],sq["text"],"squad rows must be 1..members")
         if sq["spacing"]<=0 or sq["depth"]<=0: err(sq["line"],sq["text"],"squad spacing/depth must be > 0")
+    for name,cw in sc.crowds.items():
+        if cw["members"]<1: err(cw["line"],cw["text"],"crowd members must be >= 1")
+        if cw["template"] not in MORPHOLOGY_PRESETS:
+            err(cw["line"],cw["text"],f"crowd unknown template {cw['template']}; known={sorted(MORPHOLOGY_PRESETS)}")
+        if cw["near_cap"]<0 or cw["mid_cap"]<0:
+            err(cw["line"],cw["text"],"crowd near_cap/mid_cap must be >= 0")
+        if cw["width"]<=0 or cw["depth"]<=0:
+            err(cw["line"],cw["text"],"crowd width/depth must be > 0")
+        if cw["clusters"]<1: err(cw["line"],cw["text"],"crowd clusters must be >= 1")
+        if cw["cluster_spread"]<0 or cw["height_sd"]<0 or cw["speed_sd"]<0:
+            err(cw["line"],cw["text"],"crowd spread/sd must be >= 0")
+        for key in ("colors","props"):
+            try: _weighted_spec(cw[key])
+            except ValueError as ex: err(cw["line"],cw["text"],f"crowd {key}: {ex}")
     for bt in sc.battles:
         for n in (bt["a"],bt["b"]):
             if n not in sc.squads: err(bt["line"],bt["text"],f"battle unknown squad {n}")
@@ -803,7 +909,7 @@ def check(dsl):
         _sync_range(sq["line"],sq["text"],"sync_strength",sq.get("sync_strength"),0,1)
         _sync_range(sq["line"],sq["text"],"tolerance",sq.get("tolerance"),0,None,True)
         _sync_range(sq["line"],sq["text"],"jitter",sq.get("jitter"),0,None)
-    if not sc.entities and not sc.squads:
+    if not sc.entities and not sc.squads and not sc.crowds:
         warnings.append(dict(line=None,text="",reason="no entities declared"))
     return dict(ok=not errors,errors=errors,warnings=warnings,
                 entities=list(sc.entities),style=style,
@@ -824,7 +930,13 @@ def check(dsl):
                                 battle_actions=["clash","volley","bombard"],
                                 sync_presets=sorted(SYNC_PRESETS),
                                 sync_params=["strength","coupling","jitter",
-                                             "tolerance","beats","seed"]))
+                                             "tolerance","beats","seed"],
+                                crowd_tiers=["near","mid","far"],
+                                crowd_params=["members","template","seed","near_cap",
+                                              "mid_cap","width","depth","clusters",
+                                              "cluster_spread","height_mean","height_sd",
+                                              "speed_mean","speed_sd","flow_deg",
+                                              "colors","props"]))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -1300,6 +1412,170 @@ def _evaluate_battle(sc,result,add,events):
             t=ev["t"]
 
 
+def _evaluate_crowd(sc, result, add, events):
+    """Crowd LOD evaluation (see CROWD_* note). Sampling is O(n) with a
+    per-crowd seeded RNG; individual spacing judgement runs only inside
+    the near tier, mid is cluster aggregates, far is density/flow."""
+    if not sc.crowds:
+        return
+    for name, cw in sc.crowds.items():
+        n = cw["members"]
+        try:
+            colors = _weighted_spec(cw["colors"])
+            props = _weighted_spec(cw["props"])
+        except ValueError as ex:
+            add("crowd", False, f"crowd {name} bad weighted spec: {ex}")
+            continue
+        rng = random.Random(cw["seed"] * 100003 + 17)
+        # cluster centres uniform in the area, members gaussian around one
+        centres = [(cw["x"] + rng.uniform(-cw["width"] / 2, cw["width"] / 2),
+                    cw["z"] + rng.uniform(-cw["depth"] / 2, cw["depth"] / 2))
+                   for _ in range(cw["clusters"])]
+        color_names = [c for c, _ in colors]
+        color_w = [w for _, w in colors]
+        prop_names = [c for c, _ in props]
+        prop_w = [w for _, w in props]
+        members = []
+        clamped = 0
+        for i in range(n):
+            ci = rng.randrange(cw["clusters"])
+            cx, cz = centres[ci]
+            px = cx + rng.gauss(0.0, cw["cluster_spread"])
+            pz = cz + rng.gauss(0.0, cw["cluster_spread"])
+            height, ch = _trunc_gauss(rng, cw["height_mean"], cw["height_sd"],
+                                      *CROWD_HEIGHT_CLAMP)
+            speed, cs = _trunc_gauss(rng, cw["speed_mean"], cw["speed_sd"],
+                                     *CROWD_SPEED_CLAMP)
+            clamped += ch + cs
+            members.append(dict(i=i, cluster=ci, x=px, z=pz, height=height,
+                                speed=speed, phase=rng.random(),
+                                color=rng.choices(color_names, color_w)[0],
+                                prop=rng.choices(prop_names, prop_w)[0]))
+        # tier assignment: nearest to camera first
+        if sc.camera:
+            cam = (sc.camera["pos"][0], sc.camera["pos"][2])
+        else:
+            cam = (cw["x"], cw["z"] - cw["depth"] / 2 - 10.0)
+        order = sorted(range(n),
+                       key=lambda i: math.hypot(members[i]["x"] - cam[0],
+                                                members[i]["z"] - cam[1]))
+        near_n = min(cw["near_cap"], n)
+        mid_n = min(cw["mid_cap"], n - near_n)
+        far_n = n - near_n - mid_n
+        tiers = dict(near=order[:near_n], mid=order[near_n:near_n + mid_n],
+                     far=order[near_n + mid_n:])
+        for tier, idxs in tiers.items():
+            for i in idxs:
+                members[i]["tier"] = tier
+        # near: individual spacing, all pairs inside the tier only
+        near = [members[i] for i in tiers["near"]]
+        near_pairs = near_n * (near_n - 1) // 2
+        near_min = min((math.hypot(near[a]["x"] - near[b]["x"],
+                                   near[a]["z"] - near[b]["z"])
+                        for a in range(near_n) for b in range(a + 1, near_n)),
+                       default=None)
+        near_close = sum(1 for a in range(near_n) for b in range(a + 1, near_n)
+                         if math.hypot(near[a]["x"] - near[b]["x"],
+                                       near[a]["z"] - near[b]["z"]) < BODY_DIAMETER_M)
+        near_min_before = near_min
+        # near-tier separation relaxation: perceived individuals must not
+        # overlap, so push near pairs apart to BODY_DIAMETER_M. Mid/far
+        # keep the raw sampled distribution (nobody tracks them singly).
+        near_disp = [0.0] * near_n
+        for _ in range(200):
+            moved = False
+            for a in range(near_n):
+                for b in range(a + 1, near_n):
+                    dx = near[b]["x"] - near[a]["x"]
+                    dz = near[b]["z"] - near[a]["z"]
+                    d = math.hypot(dx, dz)
+                    if d >= BODY_DIAMETER_M:
+                        continue
+                    if d < 1e-9:
+                        ang = (a * 37 + b * 17) % 360 * math.pi / 180
+                        dx, dz, d = math.cos(ang), math.sin(ang), 1.0
+                    push = (BODY_DIAMETER_M - d) / 2
+                    ux, uz = dx / d, dz / d
+                    near[a]["x"] -= ux * push; near[a]["z"] -= uz * push
+                    near[b]["x"] += ux * push; near[b]["z"] += uz * push
+                    near_disp[a] += push; near_disp[b] += push
+                    moved = True
+            if not moved:
+                break
+        near_min = min((math.hypot(near[a]["x"] - near[b]["x"],
+                                   near[a]["z"] - near[b]["z"])
+                        for a in range(near_n) for b in range(a + 1, near_n)),
+                       default=None)
+        near_close_after = sum(1 for a in range(near_n) for b in range(a + 1, near_n)
+                               if math.hypot(near[a]["x"] - near[b]["x"],
+                                             near[a]["z"] - near[b]["z"]) < BODY_DIAMETER_M - 1e-9)
+        # mid: cluster aggregates only
+        mid_cells = {}
+        for i in tiers["mid"]:
+            mid_cells.setdefault(members[i]["cluster"], []).append(members[i])
+        mid_agg = [dict(cluster=c, members=len(ms),
+                        mean_height=round(sum(m["height"] for m in ms) / len(ms), 3),
+                        mean_speed=round(sum(m["speed"] for m in ms) / len(ms), 3))
+                   for c, ms in sorted(mid_cells.items())]
+        # far: density + mean flow only
+        area = cw["width"] * cw["depth"]
+        far = [members[i] for i in tiers["far"]]
+        flow_rad = math.radians(cw["flow_deg"])
+        far_flow = (sum(m["speed"] for m in far) / far_n) if far_n else 0.0
+        cluster_sizes = [sum(1 for m in members if m["cluster"] == c)
+                         for c in range(cw["clusters"])]
+        def counts(key):
+            out = {}
+            for m in members:
+                out[m[key]] = out.get(m[key], 0) + 1
+            return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+        digest = hashlib.sha256(repr([
+            (round(m["x"], 3), round(m["z"], 3), round(m["height"], 3),
+             round(m["speed"], 3), m["color"], m["prop"]) for m in members
+        ]).encode()).hexdigest()[:16]
+        info = dict(
+            template=cw["template"], members=n, seed=cw["seed"],
+            area_m=[cw["width"], cw["depth"]],
+            tiers=dict(near=near_n, mid=mid_n, far=far_n),
+            near_cap=cw["near_cap"], mid_cap=cw["mid_cap"],
+            near_pairs_checked=near_pairs,
+            near_min_spacing_m=round(near_min, 3) if near_min is not None else None,
+            near_min_spacing_before_m=(round(near_min_before, 3)
+                                       if near_min_before is not None else None),
+            near_close_pairs=near_close, near_close_pairs_after=near_close_after,
+            near_mean_displacement_m=round(sum(near_disp) / near_n, 3) if near_n else 0.0,
+            mid_cells=len(mid_agg), mid_aggregates=mid_agg,
+            far_density_per_m2=round(far_n / area, 4) if area else None,
+            far_mean_flow_mps=round(far_flow, 3),
+            far_flow_vector=[round(far_flow * math.cos(flow_rad), 3),
+                             round(far_flow * math.sin(flow_rad), 3)],
+            density_per_m2=round(n / area, 4) if area else None,
+            height=_stats([m["height"] for m in members]),
+            speed=_stats([m["speed"] for m in members]),
+            clamped_samples=clamped,
+            colors=counts("color"), props=counts("prop"),
+            clusters=dict(count=cw["clusters"], spread_m=cw["cluster_spread"],
+                          size_min=min(cluster_sizes), size_max=max(cluster_sizes),
+                          size_mean=round(sum(cluster_sizes) / len(cluster_sizes), 1)),
+            near_sample=[dict(i=m["i"], x=round(m["x"], 2), z=round(m["z"], 2),
+                              height=round(m["height"], 3),
+                              speed=round(m["speed"], 3), phase=round(m["phase"], 3),
+                              color=m["color"], prop=m["prop"]) for m in near[:5]],
+            checksum=digest)
+        result.setdefault("crowds", {})[name] = info
+        events.append(dict(t=0.0, type="crowd", name=name, members=n,
+                           tiers=info["tiers"], checksum=digest))
+        add("crowd", near_min is None or near_min >= BODY_DIAMETER_M - 1e-9,
+            f"crowd {name} members={n} tiers near={near_n} mid={mid_n} far={far_n} "
+            f"near_pairs={near_pairs} near_min_spacing="
+            f"{info['near_min_spacing_m']}m floor={BODY_DIAMETER_M}m "
+            f"close_pairs={near_close}->{near_close_after} "
+            f"disp={info['near_mean_displacement_m']}m density={info['density_per_m2']}/m2 "
+            f"height mean={info['height']['mean']} sd={info['height']['sd']} "
+            f"speed mean={info['speed']['mean']} sd={info['speed']['sd']} "
+            f"seed={cw['seed']} checksum={digest}")
+
+
 def _evaluate_sync(sc,result,add,events):
     """Synchronization/divergence simulation (see SYNC_PRESETS note).
     Members = actors + expanded squad members, ring neighbours in
@@ -1418,6 +1694,7 @@ def evaluate(sc):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
     _evaluate_formation(sc,result,add,events)
     _evaluate_battle(sc,result,add,events)
+    _evaluate_crowd(sc,result,add,events)
     _evaluate_sync(sc,result,add,events)
     for name,ent in sc.entities.items():
         if ent["locomotion"]=="fixed" and name in sc.moves:

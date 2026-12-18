@@ -16,6 +16,7 @@ python3 test_duel.py       # 검격 어휘 테스트 (vendor 불필요)
 python3 test_formation.py  # 대형(formation) 문법 테스트 (vendor 불필요)
 python3 test_multi.py      # 다중 얽힘(쌍검/1대2/3인전) 테스트 (vendor 불필요)
 python3 test_sync.py       # 동기화·발산 모델 테스트 (vendor 불필요)
+python3 test_crowd.py      # 군중 LOD·비균일 난수 변형 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -69,6 +70,7 @@ center_swap(from=이름, to=이름, beats=N, paths=straight|curve)
 sync preset=ensemble|battle [strength=N] [coupling=N] [jitter=N] [tolerance=N] [beats=N] [seed=N]
 actor 이름 = 프리셋(..., sync_strength=N, tolerance=N, jitter=N)  # 개체별 오차 허용치·동기화 강도
 squad 이름(..., sync_strength=N, tolerance=N, jitter=N)
+crowd 이름(members=N, template=biped, seed=N, near_cap=60, mid_cap=N, width=N, depth=N, clusters=N, cluster_spread=N, height_mean=N, height_sd=N, speed_mean=N, speed_sd=N, flow_deg=N, colors=이름:가중|..., props=이름:가중|...)
 ```
 
 미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
@@ -282,3 +284,45 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
   60인의 5배 이상이지만 전투 허용치 안이다.
 - 개체별 덮어쓰기: sync_strength=0, tolerance=0.05인 한 명이
   peak_ratio 2.593으로 최악 개체가 되고 4박부터 초과한다.
+
+## 군중 LOD + 비균일 난수 변형 (2026-12-18 구현)
+
+동일 개체 템플릿 하나를 비균일 난수로 수천 개 뿌리고, 판정 비용은
+인원수가 아니라 지각되는 상세 수준에 맞춘다. 사람이 이동 개체로
+추적하는 건 60명 안쪽이라는 전제다.
+
+- 변형 분포(전부 가정값): 키·속도는 절단 정규분포
+  (기본 키 평균 1.70m σ0.08, 속도 평균 1.1m/s σ0.35, 클램프 건수 보고),
+  색·소품은 가중치 선택(`colors=gray:5|brown:3|...`),
+  위치는 군집 중심(면적 내 균일) 주변 가우스 산포
+  (`clusters=`, `cluster_spread=`). `seed=` 고정 시 같은 군중이
+  재현되고 결과 `checksum`으로 확인할 수 있다.
+- LOD 층 배정은 카메라(선언된 camera x,z, 없으면 군중 앞쪽 지점)
+  거리순 자동이다. 근경 `near_cap`(기본 60): 개별 변형 + 층 내부
+  전쌍 간격 판정(60명=1,770쌍) + 겹침 이완(최소 간격 0.5m까지
+  밀어내고 평균 변위 보고). 중경 `mid_cap`(기본 근경의 9배=540):
+  클러스터 집계(인원·평균 키/속도)만. 원경 나머지: 밀도(/m²)와
+  평균 흐름(속도 벡터)만.
+- 샘플링 자체는 O(n)이고 전쌍 항은 근경 내부에만 있다. 인원이
+  늘어도 층 크기는 캡에 묶인다.
+- 결과 JSON `crowds`: 층별 인원, 근경 쌍 수·간격(이완 전/후)·
+  변위, 중경 셀 집계, 원경 밀도·흐름, 키/속도 분포 통계,
+  색/소품 카운트, 클러스터 크기, 근경 표본 5명, checksum.
+  lint 규칙 `crowd`(전 프리셋 warn).
+
+테스트 실측 (test_crowd.py, 2026-12-18):
+- 좀비떼 3,000명(seed=1, 60x40m, 클러스터 24): 층 near 60 /
+  mid 540 / far 2,400, 판정 0.136초. 근경 최소 간격 0.111m→
+  이완 후 0.5m, 겹침 쌍 27→0, 평균 변위 0.134m. 밀도 1.25/m²,
+  원경 평균 흐름 1.105m/s.
+- 변형 분포: 키 평균 1.6994m σ0.0801 (1.437..2.005m),
+  속도 평균 1.0987m/s σ0.3468 (0.1..2.147m), 클램프 8건.
+  색 gray 1,354/brown 799/black 556/red 291 (가중 5:3:2:1),
+  소품 none 2,079/bag 616/hat 305 (가중 7:2:1).
+  클러스터 크기 95..142명(평균 125).
+- 시드 재현: 같은 seed checksum 동일, 다른 seed 상이.
+- 스케일링: 60인 0.004초 / 600인 0.011초 / 10,000인 0.237초,
+  근경 쌍 수는 전부 1,770으로 고정.
+- 한계: 중경·원경은 개별 간격을 판정하지 않는다(집계/밀도만).
+  근경 이완은 위치만 밀어내며 궤적·충돌 판정은 없다.
+  분포 기본값은 전부 가정이다.
