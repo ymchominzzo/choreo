@@ -19,6 +19,8 @@ python3 test_sync.py       # 동기화·발산 모델 테스트 (vendor 불필�
 python3 test_crowd.py      # 군중 LOD·비균일 난수 변형 테스트 (vendor 불필요)
 python3 test_directing.py  # 연출 장부(축선/콘티/팔레트/타이밍) 테스트 (vendor 불필요)
 python3 test_prompt_compile.py  # 프롬프트 컴파일 층 테스트 (vendor 불필요)
+python3 test_steel_parallel.py  # Steel 병렬 구조 테스트 (vendor 불필요)
+python3 test_detail_fields.py   # 디테일 상향 보정 층 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -484,3 +486,48 @@ Steel의 병렬 방식(독립 월드 배치, 관절 트리 레벨 병렬, 유사
 (prompt_compile/pipeline_bridge와 같은 위치).
 테스트: `python3 test_steel_parallel.py` (전부 PASS, 기존
 test_sync/test_crowd도 통과).
+
+## 디테일 상향 보정 층 (detail_fields.py, 2026-12-18)
+
+머리카락 운동·피부 모공·미세 불균형을 벡터합 필드로 재현할 때
+몇 명까지 가능한지 실측한 층. 티어 선언(가정값): light 6,144점
+(머리 가이드 128×12, 피부 64×64, 비대칭 512), standard 21,504점
+(256×16, 128×128, 1,024), hero 94,208점(1,024×24, 256×256,
+4,096). 필드 평가는 1인당 프레임당 22,528 / 73,728 / 327,680회.
+
+실측 (2026-12-18, Python 3.12, 중앙값): 현재
+`steel_parallel.deform_points` 그대로는 점×필드마다 거리·제곱근을
+다시 계산해 standard 1인 294ms/frame이라 실시간 불가. 가중치를
+템플릿당 한 번 캐시하면 같은 벡터합을 곱셈-덧셈만으로 평가해
+standard 1인 15.7ms, light 4.5ms, hero 74.6ms (순수 Python, 이
+모듈). NumPy 배치 행렬곱이면 standard 0.7ms·hero 3.0ms까지
+내려가지만 NumPy는 이 레포 의존성이 아니며, 그 수치는 도입 시
+천장이다. 같은 템플릿 재사용 측정이라 서로 다른 인물 템플릿에서는
+메모리 대역폭만큼 더 든다.
+
+- `DetailTemplate`: 컴포넌트별 점+캐시 가중치, 프레임마다 필드
+  벡터만 교체. `deform_points`와 수치 일치 검증(오차 2.2e-16).
+  점 구간은 초노드 청크로 처리(스케줄링일 뿐 결과 동일).
+- `capacity(tier, budget_ms, path)` / `lod_plan(near_people, ...)`:
+  실측 ms/인 기준 용량과 근경 LOD 배정. 24fps 프레임 예산
+  41.7ms를 디테일 층이 전부 쓴다고 가정하면 순수 Python 캐시
+  경로로 standard 2명, light 9명, hero 0명. 60명 근경은
+  hero 2·standard 10·light 48 배정 시 NumPy 경로 40.7ms/frame
+  실측(standard 60명 기준)이지만 순수 Python에서는 대부분
+  선언 전용(파라미터만, 프레임 평가 없음)으로 강등된다.
+- `correct_hair_chain`: 필드 변형이 늘린 가이드 가닥 길이를
+  루트 고정 반복 투영으로 복원. 가닥 간 충돌·굽힘 강성은 없음.
+- `smooth_vectors`: 프레임 간 필드 벡터 지수 스무딩. 없으면
+  미세 불균형·머리 관성이 깜빡임으로 읽힌다.
+- `compile_detail_fragments`: 디테일 선언(머리 운동 0..1, 모공
+  밀도/깊이, 비대칭 mm)을 시각 언어 문장으로 번역하고 구간화·
+  소실을 `unsupported`에 기록(prompt_compile과 같은 규약).
+  1mm 미만 비대칭은 프롬프트가 못 잡아 dropped로 기록한다.
+
+한계: 모공은 본래 텍스처/노멀 필드이고 피부 그리드 점 평가는
+최악 경우 프록시다. 실제 운용은 모공 패턴을 텍스처 파라미터로
+두고 프레임당 저해상도 신축 필드만 평가하는 쪽이 맞다. 이 층은
+선언·평가·번역까지이며 생성 모델이 모공·개별 가닥을 그리는지
+보장하지 않고, framecheck도 픽셀에서 모공 동일성을 검증하지
+못한다. engine 본체 배선은 아직 없고 라이브러리 층이다.
+테스트: `python3 test_detail_fields.py` (전부 PASS).
