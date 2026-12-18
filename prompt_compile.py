@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Prompt compile layer: declarations -> visual language for a generation model.
+
+Position in the pipeline: declaration (numbers, AU codes, shares) ->
+compile (this module) -> generation (image/video model prompt).
+Numeric declarations handed to a model as raw numbers are mostly lost,
+so each declaration is translated into a visual sentence a model can
+act on. Translation is lossy by nature (a weight of 0.73 becomes a
+band, an unmapped AU has no sentence), and every loss is recorded in
+``unsupported`` instead of disappearing silently -- the same concept
+the verdict side already uses for unparseable DSL.
+
+Output of compile_prompt(spec)::
+
+    {"schema": "prompt-compile/1",
+     "prompt_fragments": [visual sentence, ...],
+     "unsupported": [{"source": "character_weights.confidence",
+                      "value": 0.73,
+                      "reason": "quantized to band ...",
+                      "loss": "quantized" | "partial" | "dropped"}],
+     "trace_id": <passed through unchanged, only if present in input>}
+
+``trace_id`` is the trace/1 link: the caller stamps one id on the
+declaration, this compile result, the generation request and the
+verdict, so a judged frame can be traced back to the exact declaration
+and to what the compile step dropped.
+
+Deterministic: same input, same output. Dict sections are processed in
+sorted-key order, sections in a fixed order; palette list order is the
+caller's and is preserved. Standard library only. Band boundaries and
+descriptions are assumptions for prompt wording, not measurements.
+"""
+import copy
+import math
+import re
+
+SCHEMA = "prompt-compile/1"
+
+# Weight bands: (upper bound exclusive, label, intensity adverb).
+# The last band includes 1.0.
+_WEIGHT_BANDS = [
+    (0.2, "0.0-0.2", "거의 드러나지 않게"),
+    (0.4, "0.2-0.4", "약하게"),
+    (0.6, "0.4-0.6", "중간 정도로"),
+    (0.8, "0.6-0.8", "강하게"),
+    (1.0, "0.8-1.0", "매우 강하게"),
+]
+
+# Known character axes: key -> (low-end visual, high-end visual).
+# The input key itself is always preserved in the fragment; an unknown
+# axis still gets an intensity sentence, but its meaning is recorded
+# as a partial loss because this table cannot picture it.
+_AXIS_VISUALS = {
+    "confidence": ("시선을 피하고 어깨가 올라가며 몸이 움츠러듦",
+                   "시선을 정면으로 두고 어깨가 펴지며 가슴이 열림"),
+    "신뢰": ("시선을 피하고 어깨가 올라가며 몸이 움츠러듦",
+             "시선을 정면으로 두고 어깨가 펴지며 가슴이 열림"),
+    "자신감": ("시선을 피하고 어깨가 올라가며 몸이 움츠러듦",
+               "시선을 정면으로 두고 어깨가 펴지며 가슴이 열림"),
+    "aggression": ("몸을 뒤로 빼고 손이 낮게 머묾",
+                   "몸을 앞으로 기울이고 턱이 앞으로 나오며 손이 치켜올라감"),
+    "공격성": ("몸을 뒤로 빼고 손이 낮게 머묾",
+               "몸을 앞으로 기울이고 턱이 앞으로 나오며 손이 치켜올라감"),
+    "fear": ("몸이 풀려 있고 움직임이 느긋함",
+             "몸이 굳고 뒤로 물러서며 손이 얼굴 쪽으로 올라감"),
+    "두려움": ("몸이 풀려 있고 움직임이 느긋함",
+               "몸이 굳고 뒤로 물러서며 손이 얼굴 쪽으로 올라감"),
+    "anger": ("얼굴과 어깨의 힘이 풀려 있음",
+              "미간이 좁아지고 턱에 힘이 들어가며 주먹이 쥐어짐"),
+    "분노": ("얼굴과 어깨의 힘이 풀려 있음",
+             "미간이 좁아지고 턱에 힘이 들어가며 주먹이 쥐어짐"),
+    "joy": ("입꼬리가 처지고 눈빛이 가라앉음",
+            "입꼬리가 올라가고 눈가가 접히며 몸이 가볍게 들썩임"),
+    "기쁨": ("입꼬리가 처지고 눈빛이 가라앉음",
+             "입꼬리가 올라가고 눈가가 접히며 몸이 가볍게 들썩임"),
+    "sadness": ("고개가 들려 있고 어깨가 펴져 있음",
+                "고개가 숙여지고 어깨가 처지며 시선이 아래로 떨어짐"),
+    "슬픔": ("고개가 들려 있고 어깨가 펴져 있음",
+             "고개가 숙여지고 어깨가 처지며 시선이 아래로 떨어짐"),
+    "tension": ("근육이 풀려 있고 호흡이 느림",
+                "목과 어깨 근육이 팽팽하고 호흡이 얕고 빠름"),
+    "긴장": ("근육이 풀려 있고 호흡이 느림",
+             "목과 어깨 근육이 팽팽하고 호흡이 얕고 빠름"),
+    "energy": ("움직임이 느리고 자세가 낮게 가라앉음",
+               "움직임이 크고 빠르며 자세가 높고 탄력 있음"),
+    "에너지": ("움직임이 느리고 자세가 낮게 가라앉음",
+               "움직임이 크고 빠르며 자세가 높고 탄력 있음"),
+    "fatigue": ("자세가 곧고 눈이 또렷하게 떠져 있음",
+                "어깨가 처지고 눈꺼풀이 무겁게 내려앉음"),
+    "피로": ("자세가 곧고 눈이 또렷하게 떠져 있음",
+             "어깨가 처지고 눈꺼풀이 무겁게 내려앉음"),
+    "dominance": ("상대보다 낮고 작은 자세로 물러서 있음",
+                  "상대보다 높고 넓게 서서 공간을 차지함"),
+    "지배": ("상대보다 낮고 작은 자세로 물러서 있음",
+             "상대보다 높고 넓게 서서 공간을 차지함"),
+    "vulnerability": ("몸을 감싸지 않고 열린 자세임",
+                      "팔로 몸을 감싸고 목과 배를 가림"),
+    "취약함": ("몸을 감싸지 않고 열린 자세임",
+               "팔로 몸을 감싸고 목과 배를 가림"),
+    "focus": ("시선이 흩어지고 고개가 자주 움직임",
+              "시선이 한 점에 고정되고 고개가 움직이지 않음"),
+    "집중": ("시선이 흩어지고 고개가 자주 움직임",
+             "시선이 한 점에 고정되고 고개가 움직이지 않음"),
+    "calmness": ("움직임이 잦고 호흡이 빠름",
+                 "움직임이 적고 호흡이 느리고 깊음"),
+    "차분함": ("움직임이 잦고 호흡이 빠름",
+               "움직임이 적고 호흡이 느리고 깊음"),
+    "pain": ("몸이 풀려 있고 얼굴이 편안함",
+             "몸이 움츠러들고 얼굴이 일그러지며 아픈 쪽을 감쌈"),
+    "통증": ("몸이 풀려 있고 얼굴이 편안함",
+             "몸이 움츠러들고 얼굴이 일그러지며 아픈 쪽을 감쌈"),
+    "determination": ("시선이 흔들리고 자세가 느슨함",
+                      "턱이 단단히 다물리고 시선이 목표에 고정됨"),
+    "결의": ("시선이 흔들리고 자세가 느슨함",
+             "턱이 단단히 다물리고 시선이 목표에 고정됨"),
+    "shame": ("고개가 들려 있고 시선이 정면을 향함",
+              "고개가 숙여지고 시선이 바닥으로 피하며 얼굴이 붉어짐"),
+    "수치심": ("고개가 들려 있고 시선이 정면을 향함",
+               "고개가 숙여지고 시선이 바닥으로 피하며 얼굴이 붉어짐"),
+    "surprise": ("얼굴이 무표정하게 가라앉아 있음",
+                 "눈썹이 치켜올라가고 눈이 크게 떠지며 입이 벌어짐"),
+    "놀람": ("얼굴이 무표정하게 가라앉아 있음",
+             "눈썹이 치켜올라가고 눈이 크게 떠지며 입이 벌어짐"),
+    "disgust": ("얼굴이 편안하게 풀려 있음",
+                "코가 찡그려지고 윗입술이 올라가며 고개가 뒤로 빠짐"),
+    "혐오": ("얼굴이 편안하게 풀려 있음",
+             "코가 찡그려지고 윗입술이 올라가며 고개가 뒤로 빠짐"),
+    "affection": ("몸이 상대에게서 떨어져 있고 시선이 닿지 않음",
+                  "몸이 상대 쪽으로 기울고 시선이 부드럽게 머묾"),
+    "애정": ("몸이 상대에게서 떨어져 있고 시선이 닿지 않음",
+             "몸이 상대 쪽으로 기울고 시선이 부드럽게 머묾"),
+    "hostility": ("상대를 향해 열린 자세임",
+                  "몸이 비스듬히 닫히고 시선이 날카롭게 상대를 겨냥함"),
+    "적대감": ("상대를 향해 열린 자세임",
+               "몸이 비스듬히 닫히고 시선이 날카롭게 상대를 겨냥함"),
+}
+
+# FACS Action Units -> facial visual. Only units listed here compile;
+# anything else is recorded as dropped, never guessed.
+_FACS_VISUALS = {
+    1: "안쪽 눈썹이 올라감",
+    2: "바깥쪽 눈썹이 올라감",
+    4: "눈썹이 내려가고 미간이 좁아짐",
+    5: "위 눈꺼풀이 크게 열려 눈이 커짐",
+    6: "볼이 올라가고 눈가가 좁아짐",
+    7: "눈꺼풀이 조여져 눈매가 날카로워짐",
+    9: "코가 찡그려짐",
+    10: "윗입술이 올라감",
+    11: "팔자주름이 깊어짐",
+    12: "입꼬리가 올라감",
+    14: "입꼬리가 조여지고 볼에 보조개가 팸",
+    15: "입꼬리가 내려감",
+    16: "아랫입술이 내려감",
+    17: "턱이 올라가고 아랫입술이 밀려 올라감",
+    18: "입술이 오므라짐",
+    20: "입술이 옆으로 당겨짐",
+    22: "입술이 앞으로 모임",
+    23: "입술이 단단히 조여짐",
+    24: "입술이 눌려 붙음",
+    25: "입술이 벌어짐",
+    26: "턱이 내려가 입이 벌어짐",
+    27: "입이 크게 벌어짐",
+    28: "입술이 안으로 빨려 들어감",
+    43: "눈이 감김",
+    45: "눈을 깜빡임",
+    51: "고개가 왼쪽으로 돌아감",
+    52: "고개가 오른쪽으로 돌아감",
+    53: "고개가 위로 들림",
+    54: "고개가 아래로 숙여짐",
+    55: "고개가 왼쪽으로 기울어짐",
+    56: "고개가 오른쪽으로 기울어짐",
+    57: "고개가 앞으로 나옴",
+    58: "고개가 뒤로 빠짐",
+}
+_FACS_INTENSITY = {  # FACS A-E intensity scale -> adverb
+    "A": "희미하게", "B": "약하게", "C": "뚜렷하게",
+    "D": "강하게", "E": "극단적으로",
+}
+
+# Palette share bands: (upper bound exclusive, label, phrase).
+_SHARE_BANDS = [
+    (0.05, "0-0.05", "화면의 아주 작은 부분만 차지함"),
+    (0.15, "0.05-0.15", "화면의 작은 부분을 차지함"),
+    (0.35, "0.15-0.35", "화면의 상당 부분을 차지함"),
+    (0.65, "0.35-0.65", "화면의 약 절반을 차지함"),
+    (0.85, "0.65-0.85", "화면의 대부분을 차지함"),
+    (1.0, "0.85-1.0", "화면의 거의 전부를 차지함"),
+]
+
+# Blade contact parameter bands: 0 = forte (near guard), 1 = tip.
+# Same convention as engine.py contact params (forte=0.25,
+# mid_blade=0.5, tip=0.95).
+_BLADE_BANDS = [
+    (0.2, "0.0-0.2", "칼자루에 가까운 칼날 뿌리에서 맞닿음"),
+    (0.4, "0.2-0.4", "칼날 뿌리 쪽에서 맞닿음"),
+    (0.6, "0.4-0.6", "칼날 중간에서 맞닿음"),
+    (0.85, "0.6-0.85", "칼날 끝 쪽에서 맞닿음"),
+    (1.0, "0.85-1.0", "칼끝 근처에서 맞닿음"),
+]
+
+_FORMATION_VISUALS = {
+    "v_shape": "중앙 한 명이 앞에 서고 나머지가 좌우 뒤로 벌어지는 V자 대형",
+    "line": "전원이 한 줄로 나란히 선 일렬 대형",
+    "circle": "전원이 원을 그리며 둘러선 원형 대형",
+    "two_rows": "앞줄과 뒷줄 두 줄로 선 대형",
+}
+
+_KNOWN_TOP_KEYS = {
+    "trace_id", "subject", "character_weights", "facs", "palette",
+    "contact", "formation", "timing", "extra_fragments", "negative",
+}
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v)
+
+
+def _jsonable(v):
+    if isinstance(v, float) and not math.isfinite(v):
+        return repr(v)
+    return copy.deepcopy(v)
+
+
+def _band(value, bands):
+    """(label, phrase) for value in [0, 1] against (upper, label, phrase)."""
+    for i, (upper, label, phrase) in enumerate(bands):
+        if value < upper or (i == len(bands) - 1 and value <= upper):
+            return label, phrase
+    return bands[-1][1], bands[-1][2]
+
+
+class _Compiler:
+    def __init__(self):
+        self.fragments = []
+        self.unsupported = []
+
+    def lose(self, source, value, reason, loss):
+        self.unsupported.append({
+            "source": source, "value": _jsonable(value),
+            "reason": reason, "loss": loss,
+        })
+
+    def quantized(self, source, value, label, what):
+        self.lose(source, value,
+                  f"{what} {value} quantized to band {label}; "
+                  "the exact value does not reach the model",
+                  "quantized")
+
+    def unit_value(self, source, value, what):
+        """Validate a 0..1 number. Returns float or None (loss recorded)."""
+        if not _is_number(value):
+            self.lose(source, value,
+                      f"{what} must be a number in 0..1", "dropped")
+            return None
+        v = float(value)
+        if not 0.0 <= v <= 1.0:
+            self.lose(source, value,
+                      f"{what} {v} outside 0..1; not clamped, "
+                      "fix the declaration", "dropped")
+            return None
+        return v
+
+    # -- sections -----------------------------------------------------
+
+    def character_weights(self, spec):
+        if not isinstance(spec, dict):
+            self.lose("character_weights", spec,
+                      "must be an object {axis: 0..1}", "dropped")
+            return
+        for axis in sorted(spec, key=str):
+            source = f"character_weights.{axis}"
+            raw = spec[axis]
+            if isinstance(raw, dict):  # {weight|value: n, ...}
+                extra = sorted(set(raw) - {"weight", "value"}, key=str)
+                for k in extra:
+                    self.lose(f"{source}.{k}", raw[k],
+                              "unknown character weight field", "dropped")
+                raw = raw.get("weight", raw.get("value"))
+            v = self.unit_value(source, raw, "character weight")
+            if v is None:
+                continue
+            label, adverb = _band(v, _WEIGHT_BANDS)
+            visuals = _AXIS_VISUALS.get(str(axis))
+            if visuals is None:
+                self.fragments.append(
+                    f"{axis} 축이 {adverb} 드러남")
+                self.lose(source, raw,
+                          f"axis {axis!r} has no visual mapping; only "
+                          "its intensity band was compiled", "partial")
+            else:
+                low, high = visuals
+                # Mid band shows neither pole strongly.
+                visual = low if v < 0.4 else high if v >= 0.6 else \
+                    "어느 쪽으로도 치우치지 않은 중간 자세임"
+                self.fragments.append(
+                    f"{axis} 축: {visual} ({adverb})")
+            self.quantized(source, raw, label, "character weight")
+
+    def facs(self, spec):
+        if not isinstance(spec, dict):
+            self.lose("facs", spec,
+                      "must be an object {AU number: A-E or 0..1}",
+                      "dropped")
+            return
+        parsed = []  # (au_number, original_key, raw_intensity)
+        for key in spec:
+            m = re.fullmatch(r"(?:AU|au)?(\d+)", str(key).strip())
+            if not m:
+                self.lose(f"facs.{key}", spec[key],
+                          "key is not an AU number", "dropped")
+                continue
+            parsed.append((int(m.group(1)), key, spec[key]))
+        compiled = []
+        for au, key, raw in sorted(parsed, key=lambda t: (t[0], str(t[1]))):
+            source = f"facs.AU{au}"
+            visual = _FACS_VISUALS.get(au)
+            if visual is None:
+                self.lose(source, raw,
+                          f"AU{au} has no visual mapping in this "
+                          "compiler", "dropped")
+                continue
+            if isinstance(raw, str) and raw.strip().upper() \
+                    in _FACS_INTENSITY:
+                adverb = _FACS_INTENSITY[raw.strip().upper()]
+                self.fragments.append(f"얼굴: {visual} ({adverb})")
+                compiled.append(au)
+            elif _is_number(raw):
+                v = self.unit_value(source, raw, "FACS intensity")
+                if v is None:
+                    continue
+                if v == 0.0:
+                    self.lose(source, raw,
+                              "intensity 0 compiles to no fragment; "
+                              "absence is not stated to the model",
+                              "dropped")
+                    continue
+                letter = "ABCDE"[min(int(v * 5), 4)]
+                self.fragments.append(
+                    f"얼굴: {visual} ({_FACS_INTENSITY[letter]})")
+                compiled.append(au)
+                self.quantized(source, raw, f"intensity {letter}",
+                               "FACS intensity")
+            else:
+                self.lose(source, raw,
+                          "intensity must be A-E or a number in 0..1",
+                          "dropped")
+        if len(compiled) >= 2:
+            self.lose("facs", [f"AU{au}" for au in compiled],
+                      "AUs compiled one by one; their combination "
+                      "(emotion reading, interaction) is not inferred",
+                      "partial")
+
+    def palette(self, spec):
+        if not isinstance(spec, list):
+            self.lose("palette", spec,
+                      "must be a list of {hex, share}", "dropped")
+            return
+        shares = []
+        for i, entry in enumerate(spec):
+            source = f"palette[{i}]"
+            if not isinstance(entry, dict):
+                self.lose(source, entry,
+                          "palette entry must be an object "
+                          "{hex, share}", "dropped")
+                continue
+            for k in sorted(set(entry) - {"hex", "share", "name",
+                                           "colorspace"}, key=str):
+                self.lose(f"{source}.{k}", entry[k],
+                          "unknown palette field", "dropped")
+            hexv = entry.get("hex")
+            name = entry.get("name")
+            if hexv is not None and not (
+                    isinstance(hexv, str)
+                    and re.fullmatch(r"#[0-9A-Fa-f]{6}", hexv)):
+                self.lose(f"{source}.hex", hexv,
+                          "hex must be #RRGGBB (CSS Color 4, sRGB)",
+                          "partial")
+                hexv = None
+            if hexv is None and not name:
+                self.lose(source, entry,
+                          "palette entry has neither hex nor name",
+                          "dropped")
+                continue
+            label_color = f"{name}({hexv})" if name and hexv else \
+                str(name or hexv)
+            if hexv is None:
+                self.lose(f"{source}.hex", None,
+                          "name-only color; no hex reaches the model, "
+                          "exact color is not pinned", "partial")
+            colorspace = entry.get("colorspace", "srgb")
+            if colorspace != "srgb":
+                self.lose(f"{source}.colorspace", colorspace,
+                          "prompt wording cannot pin a non-sRGB "
+                          "colorspace; hex is passed as sRGB wording",
+                          "partial")
+            if "share" not in entry:
+                self.fragments.append(f"{label_color} 색이 화면에 나타남")
+                self.lose(f"{source}.share", None,
+                          "no share declared; relative amount is not "
+                          "compiled", "partial")
+                continue
+            v = self.unit_value(f"{source}.share", entry["share"],
+                                "palette share")
+            if v is None:
+                continue
+            shares.append(v)
+            if v == 0.0:
+                self.lose(f"{source}.share", entry["share"],
+                          "share 0 compiles to no fragment; absence "
+                          "is not stated to the model", "dropped")
+                continue
+            label, phrase = _band(v, _SHARE_BANDS)
+            self.fragments.append(f"{label_color} 색이 {phrase}")
+            self.quantized(f"{source}.share", entry["share"], label,
+                           "palette share")
+        if shares and abs(sum(shares) - 1.0) > 0.01:
+            self.lose("palette", round(sum(shares), 6),
+                      "shares do not sum to 1; compiled as declared, "
+                      "not renormalized", "partial")
+
+    def contact(self, spec):
+        if not isinstance(spec, dict):
+            self.lose("contact", spec, "must be an object", "dropped")
+            return
+        aliases = {"blade_param": "blade_param",
+                   "contact_param": "blade_param",
+                   "blade_position": "blade_param",
+                   "penetration_m": "penetration_m",
+                   "penetration": "penetration_m",
+                   "outcome": "outcome"}
+        seen = {}
+        for k in sorted(spec, key=str):
+            canon = aliases.get(k)
+            if canon is None:
+                self.lose(f"contact.{k}", spec[k],
+                          "unknown contact field", "dropped")
+            elif canon in seen:
+                self.lose(f"contact.{k}", spec[k],
+                          f"duplicate of contact.{seen[canon]}; "
+                          "first value kept", "dropped")
+            else:
+                seen[canon] = k
+        if "blade_param" in seen:
+            raw = spec[seen["blade_param"]]
+            v = self.unit_value("contact.blade_param", raw,
+                                "blade contact parameter")
+            if v is not None:
+                label, phrase = _band(v, _BLADE_BANDS)
+                self.fragments.append(f"두 칼날이 {phrase}")
+                self.quantized("contact.blade_param", raw, label,
+                               "blade contact parameter")
+        if "penetration_m" in seen:
+            raw = spec[seen["penetration_m"]]
+            if not _is_number(raw) or float(raw) < 0:
+                self.lose("contact.penetration_m", raw,
+                          "penetration_m must be a number >= 0",
+                          "dropped")
+            elif float(raw) == 0.0:
+                self.fragments.append(
+                    "칼날이 몸을 관통하지 않고 막힘")
+            else:
+                v = float(raw)
+                label, phrase = (
+                    ("0-0.05m", "칼날이 얕게 파고듦") if v <= 0.05 else
+                    ("0.05-0.2m", "칼날이 뚜렷이 파고듦") if v <= 0.2 else
+                    ("0.2m+", "칼날이 깊이 관통함"))
+                self.fragments.append(phrase)
+                self.quantized("contact.penetration_m", raw, label,
+                               "penetration depth (m)")
+        if "outcome" in seen:
+            raw = spec[seen["outcome"]]
+            known = {"parried": "공격이 칼날에 막혀 빗나감",
+                     "blocked": "공격이 막힘",
+                     "hit": "공격이 몸에 닿음",
+                     "hit_unblocked": "막히지 않은 공격이 몸에 닿음"}
+            if raw in known:
+                self.fragments.append(known[raw])
+            else:
+                self.lose("contact.outcome", raw,
+                          "unknown contact outcome", "dropped")
+
+    def formation(self, spec):
+        if not isinstance(spec, dict):
+            self.lose("formation", spec, "must be an object", "dropped")
+            return
+        for k in sorted(set(spec) - {"type", "members", "spacing_m",
+                                      "spacing", "depth_m", "depth"},
+                        key=str):
+            self.lose(f"formation.{k}", spec[k],
+                      "unknown formation field", "dropped")
+        ftype = spec.get("type")
+        members = spec.get("members")
+        members_ok = isinstance(members, int) \
+            and not isinstance(members, bool) and members >= 1
+        if members is not None and not members_ok:
+            self.lose("formation.members", members,
+                      "members must be an integer >= 1", "dropped")
+        visual = _FORMATION_VISUALS.get(ftype)
+        if visual is not None:
+            prefix = f"{members}명이 " if members_ok else ""
+            self.fragments.append(f"{prefix}{visual}")
+        elif ftype is not None:
+            prefix = f"{members}명이 " if members_ok else ""
+            self.fragments.append(f"{prefix}{ftype} 대형으로 섬")
+            self.lose("formation.type", ftype,
+                      "formation type has no visual mapping; the "
+                      "name is passed through as-is", "partial")
+        elif members_ok:
+            self.fragments.append(f"{members}명이 대형으로 섬")
+            self.lose("formation.type", None,
+                      "no formation type declared", "partial")
+        for field, what, bands in (
+                ("spacing_m", "formation spacing (m)",
+                 [(0.8, "0-0.8m", "서로 바짝 붙은 간격"),
+                  (1.6, "0.8-1.6m", "팔을 뻗으면 닿을 간격"),
+                  (float("inf"), "1.6m+", "넓게 벌어진 간격")]),
+                ("depth_m", "formation depth (m)",
+                 [(0.8, "0-0.8m", "앞뒤 간격이 좁음"),
+                  (1.6, "0.8-1.6m", "앞뒤 간격이 보통임"),
+                  (float("inf"), "1.6m+", "앞뒤 간격이 넓음")])):
+            key = field if field in spec else field[:-2]
+            if key not in spec:
+                continue
+            raw = spec[key]
+            if not _is_number(raw) or float(raw) < 0:
+                self.lose(f"formation.{field}", raw,
+                          f"{what} must be a number >= 0", "dropped")
+                continue
+            label, phrase = _band(float(raw), bands)
+            self.fragments.append(phrase)
+            self.quantized(f"formation.{field}", raw, label, what)
+
+    def timing(self, spec):
+        if not isinstance(spec, dict):
+            self.lose("timing", spec, "must be an object", "dropped")
+            return
+        known = {"cadence", "anticipation_ms", "recovery_ms",
+                 "strike_frames", "impact_hold_frames", "fps", "bpm",
+                 "duration_s"}
+        for k in sorted(set(spec) - known, key=str):
+            self.lose(f"timing.{k}", spec[k],
+                      "unknown timing field", "dropped")
+        if "cadence" in spec:
+            raw = spec["cadence"]
+            m = re.fullmatch(r"(\d+)s?", str(raw).strip()) \
+                if isinstance(raw, (int, str)) \
+                and not isinstance(raw, bool) else None
+            if not m or int(m.group(1)) < 1:
+                self.lose("timing.cadence", raw,
+                          "cadence must be 1, 2, 3... (frames per "
+                          "drawing)", "dropped")
+            else:
+                n = int(m.group(1))
+                phrase = {1: "매 프레임 이어지는 부드러운 움직임",
+                          2: "2프레임마다 한 장씩 끊기는 움직임",
+                          3: "3프레임마다 한 장씩 끊기는 움직임"}.get(n)
+                if phrase is None:
+                    phrase = f"{n}프레임마다 한 장씩 끊기는 움직임"
+                    self.lose("timing.cadence", raw,
+                              "cadence above 3s is outside the "
+                              "declared 1s/2s/3s vocabulary; compiled "
+                              "literally", "partial")
+                self.fragments.append(phrase)
+        for field, what, noun in (
+                ("anticipation_ms", "anticipation (ms)", "예비 동작"),
+                ("recovery_ms", "recovery (ms)", "회복 동작")):
+            if field not in spec:
+                continue
+            raw = spec[field]
+            if not _is_number(raw) or float(raw) < 0:
+                self.lose(f"timing.{field}", raw,
+                          f"{what} must be a number >= 0", "dropped")
+                continue
+            v = float(raw)
+            if v == 0:
+                self.fragments.append(f"{noun} 없이 바로 움직임")
+                continue
+            label, size = (("0-80ms", "아주 짧은") if v < 80 else
+                           ("80-200ms", "짧은") if v < 200 else
+                           ("200-400ms", "뚜렷한") if v < 400 else
+                           ("400ms+", "긴"))
+            self.fragments.append(f"{size} {noun} 뒤에 움직임")
+            self.quantized(f"timing.{field}", raw, label, what)
+        for field, phrase in (
+                ("strike_frames", "타격 동작은 {n}프레임으로 빠르게 지나감"),
+                ("impact_hold_frames",
+                 "충돌 순간 화면이 {n}프레임 멈춰 있음")):
+            if field not in spec:
+                continue
+            raw = spec[field]
+            if not isinstance(raw, int) or isinstance(raw, bool) \
+                    or raw < 0:
+                self.lose(f"timing.{field}", raw,
+                          f"{field} must be an integer >= 0",
+                          "dropped")
+            elif raw > 0:
+                self.fragments.append(phrase.format(n=raw))
+            else:
+                self.lose(f"timing.{field}", raw,
+                          "0 frames compiles to no fragment; absence "
+                          "is not stated to the model", "dropped")
+        if "bpm" in spec:
+            raw = spec["bpm"]
+            if _is_number(raw) and float(raw) > 0:
+                bpm = int(raw) if float(raw).is_integer() else raw
+                self.fragments.append(f"분당 {bpm}박의 리듬에 맞춘 움직임")
+            else:
+                self.lose("timing.bpm", raw,
+                          "bpm must be a number > 0", "dropped")
+        if "duration_s" in spec:
+            raw = spec["duration_s"]
+            if _is_number(raw) and float(raw) > 0:
+                self.fragments.append(f"약 {raw}초 길이의 장면")
+                self.lose("timing.duration_s", raw,
+                          "prompt wording cannot enforce clip "
+                          "duration; stated approximately", "partial")
+            else:
+                self.lose("timing.duration_s", raw,
+                          "duration_s must be a number > 0", "dropped")
+        if "fps" in spec:
+            self.lose("timing.fps", spec["fps"],
+                      "frame rate is a generation/export setting, "
+                      "not prompt wording; not compiled", "dropped")
+
+
+def compile_prompt(spec):
+    """Compile a declaration dict into prompt fragments + loss record.
+
+    Input keys: trace_id (passed through), subject (free text),
+    character_weights {axis: 0..1}, facs {AU: "A".."E" | 0..1},
+    palette [{hex, share, name?, colorspace?}],
+    contact {blade_param 0..1, penetration_m, outcome?},
+    formation {type, members, spacing_m?, depth_m?},
+    timing {cadence, anticipation_ms, recovery_ms, strike_frames,
+    impact_hold_frames, bpm, duration_s, fps},
+    extra_fragments [str] (verbatim), negative [str] (verbatim).
+    Any other key is recorded in unsupported, never silently ignored.
+    """
+    if not isinstance(spec, dict):
+        raise TypeError(f"spec must be a dict, got {type(spec).__name__}")
+    c = _Compiler()
+    subject = spec.get("subject")
+    if subject is not None:
+        if isinstance(subject, str) and subject.strip():
+            c.fragments.append(subject.strip())
+        else:
+            c.lose("subject", subject,
+                   "subject must be a non-empty string", "dropped")
+    if "character_weights" in spec:
+        c.character_weights(spec["character_weights"])
+    if "facs" in spec:
+        c.facs(spec["facs"])
+    if "palette" in spec:
+        c.palette(spec["palette"])
+    if "contact" in spec:
+        c.contact(spec["contact"])
+    if "formation" in spec:
+        c.formation(spec["formation"])
+    if "timing" in spec:
+        c.timing(spec["timing"])
+    for field, prefix in (("extra_fragments", ""), ("negative", "피할 것: ")):
+        if field not in spec:
+            continue
+        items = spec[field]
+        if not isinstance(items, list):
+            c.lose(field, items, "must be a list of strings", "dropped")
+            continue
+        for i, item in enumerate(items):
+            if isinstance(item, str) and item.strip():
+                c.fragments.append(prefix + item.strip())
+            else:
+                c.lose(f"{field}[{i}]", item,
+                       "fragment must be a non-empty string", "dropped")
+    for k in sorted(set(spec) - _KNOWN_TOP_KEYS, key=str):
+        c.lose(str(k), spec[k],
+               "unknown declaration key; no compile rule", "dropped")
+    out = {"schema": SCHEMA, "prompt_fragments": c.fragments,
+           "unsupported": c.unsupported}
+    if "trace_id" in spec:
+        out["trace_id"] = _jsonable(spec["trace_id"])
+    return out
+
+
+if __name__ == "__main__":  # tiny smoke demo, not a test
+    import json
+    print(json.dumps(compile_prompt({
+        "trace_id": "trace/1:demo",
+        "character_weights": {"confidence": 0.15, "aggression": 0.7},
+        "facs": {"AU4": "C", "AU23": 0.6, "AU99": "B"},
+        "palette": [{"hex": "#1A1A2E", "share": 0.6},
+                    {"hex": "#C0392B", "share": 0.4}],
+        "contact": {"blade_param": 0.5, "penetration_m": 0},
+        "formation": {"type": "v_shape", "members": 5},
+        "timing": {"cadence": "3s", "anticipation_ms": 160},
+    }), ensure_ascii=False, indent=2))

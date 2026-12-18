@@ -18,6 +18,7 @@ python3 test_multi.py      # 다중 얽힘(쌍검/1대2/3인전) 테스트 (vend
 python3 test_sync.py       # 동기화·발산 모델 테스트 (vendor 불필요)
 python3 test_crowd.py      # 군중 LOD·비균일 난수 변형 테스트 (vendor 불필요)
 python3 test_directing.py  # 연출 장부(축선/콘티/팔레트/타이밍) 테스트 (vendor 불필요)
+python3 test_prompt_compile.py  # 프롬프트 컴파일 층 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -362,7 +363,8 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 생성 모델은 클립마다 독립 샘플링이라 구도·연속성·색·타이밍이 컷마다
 흩어진다. 연출 장부는 그 선언을 모델 바깥에 두고 lint로 판정한다.
 판정 대상은 선언이지 렌더링 픽셀이 아니다. 모델이 지시를 따르는지는
-보장하지 않으며, 검출 후 재생성 루프가 상한이다.
+보장하지 않으며, 검출 후 재생성 여부는 사람/에이전트가 결정한다
+(자동 재생성 루프 아님).
 
 - 축선(180도): `axis A B` 선언 후 각 샷 카메라 위치(x-z 평면 프록시,
   회전 미구현)가 축 한쪽에 머무는지 판정. 첫 샷이 기준 쪽을 정하고,
@@ -392,3 +394,47 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 팔레트 편차 0.050 통과/0.600 재생성 후보, 3s 케이던스 고유 8fps·
 예비 160ms=4f·회복 120ms=3f, retime 12프레임 3s+임팩트 홀드
 [0,3,6,7,7,7,9]. check 의미 오류 10건 줄 번호 포함 검출.
+
+## 프롬프트 컴파일 층 (prompt_compile.py, 2026-12-18 구현)
+
+선언 → 컴파일 → 생성의 가운데 층. 캐릭터 가중치 0.7, FACS AU 조합,
+팔레트 share 0.6, 칼날 접촉 파라미터 같은 선언값을 숫자 그대로
+생성 모델에 던지면 소실되므로, 모델이 따라 그릴 수 있는 시각 언어
+문장으로 번역한다. `compile_prompt(spec)` (표준 라이브러리만, 결정론적):
+
+- 입력 dict: `character_weights {축: 0..1}`, `facs {AU번호: 강도 A-E
+  또는 0..1}`, `palette [{hex, share, name?, colorspace?}]`,
+  `contact {blade_param 0..1, penetration_m, outcome?}`,
+  `formation {type, members, spacing_m?, depth_m?}`,
+  `timing {cadence, anticipation_ms, recovery_ms, strike_frames,
+  impact_hold_frames, bpm, duration_s, fps}`,
+  `subject`/`extra_fragments`/`negative`(원문 통과), `trace_id`.
+- 번역 예: 가중치 구간→행동 묘사(신뢰 낮음→"시선을 피하고 어깨가
+  올라감", 축 이름은 입력 키 그대로 보존), FACS AU→얼굴 묘사 매핑표
+  (AU1·2·4·5·6·7·9·10·12·15·17·20·23·25·26 등), 팔레트 share→
+  "화면의 약 절반을 차지함" 구간 표현, blade_param→"칼날 중간에서
+  맞닿음/칼끝 근처" 구간(engine 접촉 param 규약 forte=0.25/
+  mid_blade=0.5/tip=0.95와 동일 방향), penetration 0→"관통 없이 막힘".
+- 출력: `{schema: "prompt-compile/1", prompt_fragments: [시각 문장...],
+  unsupported: [{source, value, reason, loss}], trace_id?}`.
+  `loss`는 `quantized`(구간으로 뭉개진 정밀 수치, 원값·구간 기록)·
+  `partial`(일부만 번역: 매핑 없는 축의 의미, AU 조합 해석, 이름만
+  있는 색, 합이 1이 아닌 share 등)·`dropped`(번역 불가: 매핑 없는
+  AU, 범위 밖 값, 알 수 없는 키). 번역에서 버려진 것은 조용히
+  사라지지 않고 전부 `unsupported`에 남는다 — 판정 쪽 `unsupported`
+  개념을 컴파일 쪽에도 둔 것이다. 범위 밖 값은 클램프하지 않고
+  dropped로 기록한다(선언을 고칠 것).
+- trace/1 연결: 입력 `trace_id`는 그대로 통과한다. 선언·컴파일
+  결과·생성 요청·판정(verdict/1)에 같은 trace_id를 찍으면 판정된
+  프레임에서 원래 선언과 컴파일 단계에서 버려진 것까지 거슬러
+  확인할 수 있다.
+- 한계: 구간 경계·묘사 문구는 프롬프트용 가정값이며 실측 아님.
+  컴파일은 문장을 만들 뿐 모델이 따르는지 보장하지 않는다. 판정에서
+  어긋남이 검출돼도 재생성 여부는 사람/에이전트가 결정한다
+  (자동 재생성 루프 아님).
+
+테스트 실측 (test_prompt_compile.py, 2026-12-18): 가중치 양극 묘사·
+축 이름 보존·구간 손실 기록, AU 매핑/미매핑/조합 partial, 팔레트
+share 구간·이름만 있는 색·합≠1 표시, 칼날 중간 접촉·관통 0 문장,
+대형 인원수 정확 보존, 케이던스/예비 동작/fps dropped, trace_id
+통과, 알 수 없는 키 기록, 입력 순서 무관 결정론 — 6그룹 PASS.
