@@ -21,6 +21,7 @@ python3 test_directing.py  # 연출 장부(축선/콘티/팔레트/타이밍) �
 python3 test_prompt_compile.py  # 프롬프트 컴파일 층 테스트 (vendor 불필요)
 python3 test_steel_parallel.py  # Steel 병렬 구조 테스트 (vendor 불필요)
 python3 test_detail_fields.py   # 디테일 상향 보정 층 테스트 (vendor 불필요)
+python3 test_video_extract.py   # 남의 영상 분석 추출 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -531,3 +532,39 @@ standard 1인 15.7ms, light 4.5ms, hero 74.6ms (순수 Python, 이
 보장하지 않고, framecheck도 픽셀에서 모공 동일성을 검증하지
 못한다. engine 본체 배선은 아직 없고 라이브러리 층이다.
 테스트: `python3 test_detail_fields.py` (전부 PASS).
+
+## 남의 영상 분석 추출 층 (video_extract.py, 2026-12-18)
+
+생성 전 판정의 역방향: 기존 영상 프레임에서 벡터를 추출해 같은
+어휘(골격·변형·면·궤적)로 구조를 분석한다. 입력은 프레임 행렬
+(픽셀 튜플/그레이스케일) 또는 바이너리 PPM/PGM(`read_ppm`, ffmpeg
+프레임 덤프 등 외부 추출 전제). 개체는 framecheck와 같은 선언
+색상 마스크 규약이다.
+
+- `extract_entity`: 마스크 중심·bbox·채움률, PCA 주축(방향 벡터·
+  고유값·신장률 — 칼날/사지형 마스크는 한 축이 지배, 몸통형
+  덩어리는 두 축이 비슷)이 골격 프록시, bbox 면 쿼드(u/v 벡터·
+  법선·면적, steel_parallel 규약)가 면 프록시. 마스크가 없거나
+  최소 픽셀 미만이면 추측하지 않고 `present: false`로 보고한다.
+- `deformation`: 기준 프레임 대비 크기 스케일 벡터·면적비·
+  squash 비율(찌그러짐 프록시).
+- `trajectory`: 중심 궤적, 속도·가속도 벡터(px/s, px/s², 선언
+  fps 기준), 경로 길이, 결측 프레임 간격 표시.
+- `block_motion_vectors`: 블록 매칭(정수 픽셀) 움직임 벡터.
+  무늬 없는 블록은 어디든 맞아떨어지므로 mean SAD와
+  `low_confidence`를 숨기지 않고 보고한다.
+- `mask_contact`: 마스크 간 최소 거리·겹침 픽셀(접촉/관통
+  프록시, framecheck와 같은 한계).
+- `extract_video`: 위를 묶은 `video-extract/1` 결과, trace_id 통과.
+
+한계: 의미 인식이 아니다. 사람·칼·얼굴을 알아보는 게 아니라 선언
+색이 어디 있는지를 잰다. 2D 화면 평면뿐이라 깊이 없음, 가림
+뒤 동일성 추적 없음(같은 색=같은 개체라는 선언이 전제), 블록
+매칭은 정수 픽셀·텍스처 의존, PCA 축 부호는 임의라 +x 반평면으로
+고정, 임계값(최소 마스크 4px, SAD 경고 24)은 가정값이다. 추출은
+측정까지이며 그 움직임이 좋은 연출인지는 사람 판단이다. engine
+본체 배선은 없고 라이브러리 층이다.
+테스트: `python3 test_video_extract.py` (합성 프레임: 이동 막대
+속도 96px/s·신장률, 정사각 덩어리 축 없음, squash 0.5/2.0,
+접촉 거리, 블록 벡터 (3,0) 정확 복원, 무늬 없음 저신뢰 표시,
+PPM 왕복 — 전부 PASS).
