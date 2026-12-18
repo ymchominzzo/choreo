@@ -198,3 +198,12 @@ center_swap(from=D1, to=D3, beats=4, paths=curve)
 최소 거리 0.25m 실패 / 곡선 0.603m 통과, center_swap 4박=2.0초
 직선 최소 거리 0m 실패 / 곡선 0.535m 통과, 간격 0.5m 위반 검출,
 members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일하게 통과.
+
+## 집단전투 (battle)
+- 무기(가정): spear 리치 2.5m, axe 1.3m, sword 1.8m, bow 사거리 60m·속도 40m/s, cannon 사거리 300m·속도 80m/s·착탄 반경 3m·파편 8.
+- `squad 이름(members=, rows=, spacing=, depth=, x=, weapon=, shield=, facing=)` 격자 대형, 부대 내 최소 간격 lint(바닥 0.8m).
+- `clash(a, b, dur=)`: 앞줄만 짝지어 개별 판정, 뒷줄은 지원 인원 집계(부대 근사). 방패 부대는 짝 타격 블록.
+- `volley(a, b)`: 1인 1발 포물선(비행=거리/속도, 정점=g*t^2/8), 방패 부대 절반 블록 프록시.
+- `bombard(a, b)`: 중심 착탄, 반경 내 인원 집계, 파편 운동량 보존 lint.
+- 검격 동사에도 spear/axe/bow/cannon 사용 가능.
+- 테스트: test_battle.py (30v30 앞줄 10쌍, 창 타격 10·도끼 0, 일제사격 블록 10/20, 포격 반경 내 18/30).

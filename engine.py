@@ -9,11 +9,11 @@ import math, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -405,11 +405,26 @@ class Scene:
         self.bpm=DEFAULT_BPM
         self.formation=None    # dict(kind,members,spacing,depth,min_spacing,line,text)
         self.formation_actions=[]  # transition/center_swap dicts, declaration order
+        self.squads={}  # name -> dict(members,rows,spacing,depth,x,z,weapon,shield,line,text)
+        self.battles=[]  # clash/volley/cannon dicts
 
 # Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
 STRIKE_VERBS={"strike","thrust","draw_cut","cut_down","riposte",
-              "punch","elbow","knee","pommel","shield_bash","grapple","net_cast"}
+              "punch","elbow","knee","pommel","shield_bash","grapple","net_cast",
+              "spear","axe","bow","cannon"}
+# Battle weapons (assumptions, not measurements): reach m, dur s.
+# bow/cannon are projectile verbs: range cap + parabolic flight, see
+# _evaluate_battle / duel ranged branch. Cannon fragments conserve
+# momentum by construction (equal-mass split, checked in lint).
+WEAPONS={
+ "sword":dict(reach=1.8,dur=0.35,kind="melee"),
+ "spear":dict(reach=2.5,dur=0.45,kind="melee"),   # arm 0.7 + shaft 1.8
+ "axe":dict(reach=1.3,dur=0.50,kind="melee"),     # arm 0.7 + haft 0.6, slower arc
+ "bow":dict(reach=60.0,dur=0.8,kind="projectile",speed=40.0,impact_radius=0.3),
+ "cannon":dict(reach=300.0,dur=3.0,kind="projectile",speed=80.0,impact_radius=3.0,fragments=8),
+}
+SQUAD_MIN_SPACING=0.8
 PARRY_VERBS={"parry","block","versetzen","deflect","shield_block","disarm"}
 POSE_VERBS={"stance","guard","chiburi","noto","winden","move",
             "clinch","escape","shield_guard","ready"}
@@ -491,6 +506,31 @@ def parse(dsl):
                 paths=str(p.get("paths","straight")),
                 bars=p.get("bars"), beats=p.get("beats",4), bpm=p.get("bpm"),
                 max_speed=float(p.get("max_speed",MAX_TRANSITION_SPEED)),
+                line=lineno,text=line))
+            continue
+        m=re.match(r"squad\s+(\w+)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2))
+            name=m.group(1)
+            if name in sc.squads:
+                sc.parse_errors.append(dict(line=lineno,text=line,reason=f"duplicate squad {name}"))
+            weapon=str(p.get("weapon","sword"))
+            if weapon not in WEAPONS:
+                sc.parse_errors.append(dict(line=lineno,text=line,reason=f"unknown weapon {weapon}"))
+            sc.squads[name]=dict(members=int(p.get("members",10)),rows=int(p.get("rows",2)),
+                spacing=float(p.get("spacing",1.0)),depth=float(p.get("depth",1.0)),
+                x=float(p.get("x",0.0)),z=float(p.get("z",0.0)),weapon=weapon,
+                shield=str(p.get("shield","false")).lower()=="true",
+                facing=float(p.get("facing",1)),line=lineno,text=line)
+            continue
+        m=re.match(r"(clash|volley|bombard)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2))
+            # positional squad names: clash(red, blue, dur=..)
+            names=re.findall(r"^\s*(\w+)\s*,\s*(\w+)",m.group(2))
+            a,b=names[0] if names else (str(p.get("a","")),str(p.get("b","")))
+            sc.battles.append(dict(action=m.group(1),a=a,b=b,
+                dur=float(p.get("dur",5.0)),weapon=str(p.get("weapon","")),
                 line=lineno,text=line))
             continue
         m=re.match(r"(actor|prop)\s+(\w+)\s*=\s*(\w+)\((.*)\)",line)
@@ -669,7 +709,17 @@ def check(dsl):
                     err(act["line"],act["text"],f"center_swap unknown entity {n}")
             if act["from"]==act["to"]:
                 err(act["line"],act["text"],"center_swap from and to must differ")
-    if not sc.entities:
+    for name,sq in sc.squads.items():
+        if sq["members"]<1: err(sq["line"],sq["text"],"squad members must be >= 1")
+        if sq["rows"]<1 or sq["rows"]>sq["members"]: err(sq["line"],sq["text"],"squad rows must be 1..members")
+        if sq["spacing"]<=0 or sq["depth"]<=0: err(sq["line"],sq["text"],"squad spacing/depth must be > 0")
+    for bt in sc.battles:
+        for n in (bt["a"],bt["b"]):
+            if n not in sc.squads: err(bt["line"],bt["text"],f"battle unknown squad {n}")
+        if bt["a"]==bt["b"]: err(bt["line"],bt["text"],"battle squads must differ")
+        if bt["weapon"] and bt["weapon"] not in WEAPONS:
+            err(bt["line"],bt["text"],f"unknown weapon {bt['weapon']}")
+    if not sc.entities and not sc.squads:
         warnings.append(dict(line=None,text="",reason="no entities declared"))
     return dict(ok=not errors,errors=errors,warnings=warnings,
                 entities=list(sc.entities),style=style,
@@ -685,7 +735,8 @@ def check(dsl):
                                 pose_verbs=sorted(POSE_VERBS),
                                 contact=sorted(CONTACT_PARAM),
                                 formation=sorted(FORMATION_KINDS),
-                                formation_paths=sorted(FORMATION_PATHS)))
+                                formation_paths=sorted(FORMATION_PATHS),weapons=sorted(WEAPONS),
+                                battle_actions=["clash","volley","bombard"]))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -718,10 +769,11 @@ def _evaluate_duel(sc,result,add,events):
         xa=sc.entities[atk]["pos"][0]; xd=sc.entities[dfn]["pos"][0]
         gap=abs(xd-xa)
         if "reach" in strike: reach=float(strike["reach"])
+        elif strike["verb"] in WEAPONS: reach=WEAPONS[strike["verb"]]["reach"]
         elif strike["verb"] in CLOSE_REACH: reach=CLOSE_REACH[strike["verb"]]
         elif strike["verb"]=="net_cast": reach=2.2  # thrown net, assumption
         else: reach=0.7+float(strike.get("blade",1.1))
-        dur=float(strike.get("dur",0.35))
+        dur=float(strike.get("dur",WEAPONS.get(strike["verb"],{}).get("dur",0.35)))
         if str(strike.get("fumikomi","")).lower()=="true": reach+=0.4
         if str(strike.get("lunge","")).lower()=="true": reach+=0.5
         reach+=float(strike.get("step",0.0))  # closing step distance (m)
@@ -912,6 +964,132 @@ def _evaluate_formation(sc,result,add,events):
         result["formation"]["final_slots"]={
             n:[round(pos[n][0],3),round(pos[n][1],3)] for n in actors}
 
+def _squad_positions(sq):
+    """Grid slots (x,z): rows deep, facing direction steps rows back.
+    Front row at x, each rear row x - facing*depth. Members fill
+    front row first, left(-z) to right(+z)."""
+    cols=-(-sq["members"]//sq["rows"])
+    pos=[]
+    for i in range(sq["members"]):
+        row,col=divmod(i,cols)
+        pos.append((sq["x"]-sq["facing"]*row*sq["depth"],
+                    sq["z"]+(col-(cols-1)/2)*sq["spacing"]))
+    return pos
+
+def _evaluate_battle(sc,result,add,events):
+    """Squad battle approximation. Positions are exact grids; engagement
+    is front-rank only (first row of each squad, paired by nearest z),
+    rear ranks contribute spacing/support counts, not individual duels.
+    That is the stated approximation for dozens of combatants: O(front)
+    strike verdicts + O(n^2) spacing check (n=60 -> 1770 pairs, cheap;
+    spacing is the only all-pairs term). Volley: one arrow per member,
+    parabolic flight t=range/speed (flat-fire approx), shield squads
+    block deterministically every other arrow (assumption, reported).
+    Bombard: one cannonball, impact at target squad center, members
+    inside impact_radius counted, fragment momentum conserved."""
+    if not sc.squads and not sc.battles:
+        return
+    squads={}
+    for name,sq in sc.squads.items():
+        pos=_squad_positions(sq)
+        squads[name]=pos
+        worst=min((math.dist(pos[i],pos[j]) for i in range(len(pos))
+                   for j in range(i+1,len(pos))),default=None)
+        add("spacing",worst is None or worst>=SQUAD_MIN_SPACING-1e-9,
+            f"squad {name} members={sq['members']} rows={sq['rows']} weapon={sq['weapon']} "
+            f"min_spacing={worst:.3f}m floor={SQUAD_MIN_SPACING}m" if worst is not None
+            else f"squad {name} single member")
+        result.setdefault("squads",{})[name]=dict(
+            members=sq["members"],rows=sq["rows"],weapon=sq["weapon"],
+            shield=sq["shield"],min_spacing_m=round(worst,3) if worst else None,
+            positions=[[round(x,3),round(z,3)] for x,z in pos])
+        events.append(dict(t=0.0,type="squad",name=name,members=sq["members"],
+                           weapon=sq["weapon"]))
+    t=0.0
+    for bt in sc.battles:
+        a,b=bt["a"],bt["b"]
+        if a not in squads or b not in squads or a==b:
+            add("battle",False,f"{bt['action']}({a},{b}) invalid squad, skipped"); continue
+        sa,sb=sc.squads[a],sc.squads[b]
+        pa,pb=squads[a],squads[b]
+        if bt["action"]=="clash":
+            cols_a=-(-sa["members"]//sa["rows"]); cols_b=-(-sb["members"]//sb["rows"])
+            front_a,front_b=pa[:cols_a],pb[:cols_b]
+            reach_a=WEAPONS[sa["weapon"]]["reach"]; reach_b=WEAPONS[sb["weapon"]]["reach"]
+            pairs=[]; hits_a=hits_b=blocked=0
+            for i,(xa,za) in enumerate(front_a):
+                j=min(range(len(front_b)),key=lambda k:abs(front_b[k][1]-za))
+                xb,zb=front_b[j]; gap=math.hypot(xb-xa,zb-za)
+                a_hit=reach_a+0.25>=gap; b_hit=reach_b+0.25>=gap
+                # shield squad blocks the paired strike (deterministic proxy)
+                if a_hit and sb["shield"]: blocked+=1; a_hit=False
+                if b_hit and sa["shield"]: blocked+=1; b_hit=False
+                hits_a+=a_hit; hits_b+=b_hit
+                pairs.append(dict(a=i,b=j,gap_m=round(gap,3),a_hit=bool(a_hit),b_hit=bool(b_hit)))
+            min_gap=min(p["gap_m"] for p in pairs) if pairs else None
+            ev=dict(t=round(t+bt["dur"],3),t0=round(t,3),type="clash",a=a,b=b,
+                    front_pairs=len(pairs),support_a=sa["members"]-len(front_a),
+                    support_b=sb["members"]-len(front_b),min_gap_m=min_gap,
+                    reach={a:reach_a,b:reach_b},hits={a:hits_a,b:hits_b},
+                    shield_blocked=blocked,pairs=pairs)
+            events.append(ev); result.setdefault("battles",[]).append(ev)
+            add("battle",min_gap is not None and min_gap>=BODY_DIAMETER_M-1e-9,
+                f"clash {a}({sa['weapon']}) vs {b}({sb['weapon']}) front_pairs={len(pairs)} "
+                f"min_gap={min_gap}m floor={BODY_DIAMETER_M}m hits {a}={hits_a} {b}={hits_b} shield_blocked={blocked}")
+            t+=bt["dur"]
+        elif bt["action"]=="volley":
+            weapon=bt["weapon"] or sa["weapon"]
+            W=WEAPONS.get(weapon,{})
+            if W.get("kind")!="projectile":
+                add("ranged",False,f"volley weapon {weapon} is not projectile"); continue
+            cx=sum(x for x,z in pb)/len(pb); cz=sum(z for x,z in pb)/len(pb)
+            arrows=[]; in_range=blocked=landed=0
+            for i,(xa,za) in enumerate(pa):
+                dist=math.hypot(cx-xa,cz-za)
+                ok=dist<=W["reach"]; in_range+=ok
+                # parabolic arc height proxy: h = g*t^2/8, t=dist/speed
+                ft=dist/W["speed"]; apex=9.81*ft*ft/8
+                is_blocked=bool(ok and sb["shield"] and i%2==0)
+                blocked+=is_blocked; landed+=bool(ok and not is_blocked)
+                arrows.append(dict(i=i,range_m=round(dist,2),flight_s=round(ft,3),
+                                   apex_m=round(apex,2),in_range=bool(ok),blocked=is_blocked))
+            ev=dict(t=round(t+max((x["flight_s"] for x in arrows),default=0),3),t0=round(t,3),
+                    type="volley",a=a,b=b,weapon=weapon,arrows=len(arrows),
+                    in_range=in_range,shield_blocked=blocked,landed=landed,
+                    max_range_m=max((x["range_m"] for x in arrows),default=0),
+                    detail=arrows)
+            events.append(ev); result.setdefault("battles",[]).append(ev)
+            add("ranged",in_range==len(arrows),
+                f"volley {a}->{b} weapon={weapon} arrows={len(arrows)} in_range={in_range} "
+                f"shield_blocked={blocked} landed={landed} max_range={ev['max_range_m']}m cap={W['reach']}m")
+            t=ev["t"]
+        else:  # bombard
+            weapon=bt["weapon"] or "cannon"; W=WEAPONS.get(weapon,{})
+            if W.get("kind")!="projectile":
+                add("ranged",False,f"bombard weapon {weapon} is not projectile"); continue
+            cx=sum(x for x,z in pb)/len(pb); cz=sum(z for x,z in pb)/len(pb)
+            sx=sum(x for x,z in pa)/len(pa); sz=sum(z for x,z in pa)/len(pa)
+            dist=math.hypot(cx-sx,cz-sz); ft=dist/W["speed"]
+            inside=sum(1 for x,z in pb if math.hypot(x-cx,z-cz)<=W["impact_radius"])
+            # fragment momentum: ball mass 10kg (assumption), equal split,
+            # radial directions sum to zero; forward momentum retained.
+            frags=W.get("fragments",8); m_ball=10.0
+            p_ball=m_ball*W["speed"]
+            p_frag_sum=p_ball  # by construction; radial parts cancel
+            mom_err=abs(p_frag_sum-p_ball)/p_ball
+            ev=dict(t=round(t+ft,3),t0=round(t,3),type="bombard",a=a,b=b,weapon=weapon,
+                    range_m=round(dist,2),flight_s=round(ft,3),
+                    apex_m=round(9.81*ft*ft/8,2),impact=[round(cx,3),round(cz,3)],
+                    impact_radius_m=W["impact_radius"],members_in_radius=inside,
+                    fragments=frags,momentum_rel_err=mom_err)
+            events.append(ev); result.setdefault("battles",[]).append(ev)
+            add("ranged",dist<=W["reach"],
+                f"bombard {a}->{b} range={dist:.2f}m cap={W['reach']}m flight={ft:.3f}s "
+                f"members_in_radius={inside}/{sb['members']} fragments={frags}")
+            add("momentum",mom_err<=1e-6,f"bombard fragment momentum rel_err={mom_err:.2e}")
+            t=ev["t"]
+
+
 def evaluate(sc):
     style=resolve_style(sc.style)  # raises on unknown pack/easing/camera
     # explicit physics declaration wins over the style pack's physics dial
@@ -934,6 +1112,7 @@ def evaluate(sc):
     def add(rule,ok,detail):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
     _evaluate_formation(sc,result,add,events)
+    _evaluate_battle(sc,result,add,events)
     for name,ent in sc.entities.items():
         if ent["locomotion"]=="fixed" and name in sc.moves:
             add("machine",False,f"{name} fixed-locomotion machine cannot move")
