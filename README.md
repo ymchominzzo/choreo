@@ -210,4 +210,6 @@ members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일
 
 ## License
 
-PolyForm Noncommercial License 1.0.0. Noncommercial use only; commercial use is not permitted under this license. See [LICENSE](LICENSE).
+PolyForm Noncommercial License 1.0.0. Noncommercial use only.
+Commercial use is permitted only with prior written permission from the copyright holder.
+상업 이용은 저작권자 서면 허가 시에만 가능하다. See [LICENSE](LICENSE).
