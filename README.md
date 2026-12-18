@@ -438,3 +438,11 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 share 구간·이름만 있는 색·합≠1 표시, 칼날 중간 접촉·관통 0 문장,
 대형 인원수 정확 보존, 케이던스/예비 동작/fps dropped, trace_id
 통과, 알 수 없는 키 기록, 입력 순서 무관 결정론 — 6그룹 PASS.
+
+## 파이프라인 브리지 (pipeline_bridge.py, 2026-12-18)
+
+단계 사이 소비자/변환: `check_law_refs`(법칙 ID·cannot 정확 이름 대조, 의미 판정은 사람),
+`dialogue_stage`(말투+지식 타임라인으로 대사 검증, 대사 작성은 사람/모델),
+`shot_to_camera`(스케일·앵글·리드룸→카메라, 가정값 표), `clip_transition`(J/L·매치·액션컷 인터페이스),
+`previz_to_stillframe`(screen px→stillframe at/size/depth), `identity_chain`(캐릭터→시트→오브제 연결),
+`COORDINATE_SYSTEMS`/`convert_time`(좌표·단위 통합표). 테스트: `python3 test_pipeline_bridge.py`.
