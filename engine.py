@@ -9,11 +9,11 @@ import math, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn"}),
 }
 # attach propagation coefficients (assumptions from sim)
 STIFFNESS = {"rider":0.6, "bowl":0.8}   # by entity name fallback 0.8
@@ -126,6 +126,7 @@ class Scene:
         self.lens=None      # declared lens spec (output layer only)
         self.camera=None    # declared camera dict(pos,focus_m)
         self.unsupported=[]
+        self.duel=[]  # ordered dicts: strike/parry/pose actions
 
 def parse(dsl):
     sc=Scene()
@@ -192,6 +193,28 @@ def parse(dsl):
             sc.dive=(m.group(1),str(p.get("target","")),
                      (float(w.group(1)),float(w.group(2))) if w else (0.3,1.2),
                      p.get("speed",15.0)); continue
+        if "|" in line and not line.startswith("over("):
+            parts=[x.strip() for x in line.split("|")]
+            actor=parts[0]
+            ok=True; _before=len(sc.duel)
+            for seg in parts[1:]:
+                mm=re.match(r"(\w+)\((.*)\)",seg)
+                if not mm: ok=False; break
+                verb,args=mm.group(1),_params(mm.group(2))
+                if verb in ("strike","thrust","draw_cut","cut_down","riposte"):
+                    args.setdefault("arc","thrust" if verb in ("thrust","riposte") else
+                                    "horizontal" if verb=="draw_cut" else "vertical")
+                    sc.duel.append(dict(kind="strike",actor=actor,verb=verb,**args))
+                elif verb in ("parry","block","versetzen"):
+                    sc.duel.append(dict(kind="parry",actor=actor,verb=verb,**args))
+                elif verb in ("stance","guard","chiburi","noto","winden","move"):
+                    sc.duel.append(dict(kind="pose",actor=actor,verb=verb,**args))
+                else:
+                    ok=False; break
+            if ok and actor in sc.entities: continue
+            # unknown actor/verb: roll back partial actions from this line
+            del sc.duel[_before:]
+            sc.unsupported.append(line); continue
         sc.unsupported.append(line)
     return sc
 
@@ -206,6 +229,76 @@ def _chain_to(sc, root, target):
         for c in children.get(node,[]): stack.append((c,path+[c]))
     return None
 
+# --- Duel vocabulary (strike/parry) ---
+# Assumptions (documented, not measurements): body half-width 0.25 m,
+# arm reach 0.7 m, default blade 1.1 m, default strike duration 0.35 s.
+# Contact param: 0 = guard/grip, 1 = tip. Parry names: forte=0.25,
+# mid_blade=0.5, tip=0.95; numeric contact= also accepted.
+CONTACT_PARAM={"forte":0.25,"mid_blade":0.5,"mid":0.5,"tip":0.95}
+def _evaluate_duel(sc,result,add,events):
+    t=0.0; pending=None  # strike awaiting parry resolution
+    def resolve(strike,parry):
+        atk,dfn=strike["actor"],strike.get("target_actor")
+        if dfn not in sc.entities:
+            # target= names a body part; defender = other actor
+            others=[n for n,e in sc.entities.items() if n!=atk and e["kind"]=="actor"]
+            dfn=others[0] if others else None
+        if dfn is None:
+            add("timing",False,f"{atk} strike has no defender"); return
+        xa=sc.entities[atk]["pos"][0]; xd=sc.entities[dfn]["pos"][0]
+        gap=abs(xd-xa)
+        blade=float(strike.get("blade",1.1)); reach=0.7+blade
+        dur=float(strike.get("dur",0.35))
+        if str(strike.get("fumikomi","")).lower()=="true": reach+=0.4
+        if str(strike.get("lunge","")).lower()=="true": reach+=0.5
+        reach+=float(strike.get("step",0.0))  # closing step distance (m)
+        t_hit=strike["t0"]+dur
+        overshoot=reach+0.25-gap  # tip past defender body surface
+        ev=dict(t=round(t_hit,3),type="strike",actor=atk,defender=dfn,
+                verb=strike["verb"],target=strike.get("target"),arc=strike.get("arc"),
+                gap_m=round(gap,3),reach_m=round(reach,3),overshoot_m=round(overshoot,3))
+        if overshoot<=0:
+            ev["outcome"]="miss"; events.append(ev)
+            add("timing",False,f"{atk}->{dfn} miss gap={gap:.2f}m reach={reach:.2f}m")
+            return
+        if parry is None:
+            ev["outcome"]="hit_unblocked"; ev["penetration_m"]=round(min(overshoot,0.5),3)
+            events.append(ev)
+            add("penetration",False,f"{atk}->{dfn} unblocked penetration={ev['penetration_m']:.3f}m")
+            return
+        delay=float(parry.get("delay",0.0))
+        c=parry.get("contact","mid_blade")
+        param=CONTACT_PARAM.get(str(c), None)
+        if param is None:
+            try: param=float(c)
+            except (TypeError,ValueError): param=0.5
+        late=delay>dur
+        # deflection capacity falls off toward the tip (lever assumption)
+        capacity=1.0-param
+        pen=0.0 if (not late and capacity>=0.3) else round(min(overshoot,0.5)*(0.6 if late else 0.3),3)
+        ev.update(outcome="parried" if pen==0 else "parry_failed",
+                  contact_param=param,parry_delay_s=delay,penetration_m=pen)
+        events.append(ev)
+        add("contact",0.2<=param<=0.8,f"{dfn} parry contact_param={param}")
+        add("timing",not late,f"{dfn} parry delay={delay:.2f}s strike_dur={dur:.2f}s")
+        add("penetration",pen==0,f"{atk}->{dfn} penetration={pen:.3f}m")
+    for act in sc.duel:
+        if act["kind"]=="pose":
+            events.append(dict(t=round(t,3),type="pose",actor=act["actor"],verb=act["verb"]))
+            t+=float(act.get("dur",0.1))
+        elif act["kind"]=="strike":
+            if pending: resolve(pending,None)
+            act=dict(act); act["t0"]=t; pending=act
+            t+=float(act.get("dur",0.35))+0.15  # recovery gap (assumption)
+        elif act["kind"]=="parry":
+            if pending and pending["actor"]!=act["actor"]:
+                resolve(pending,act); pending=None
+            else:
+                events.append(dict(t=round(t,3),type="parry_idle",actor=act["actor"]))
+    if pending: resolve(pending,None)
+    result["duel_actions"]=len(sc.duel)
+
+
 def evaluate(sc):
     if sc.preset not in PRESETS: raise ValueError(f"unknown preset {sc.preset}")
     P=dict(PRESETS[sc.preset]); sev=P.pop("severity")
@@ -217,6 +310,13 @@ def evaluate(sc):
                                 "lens":sc.lens,"camera":sc.camera}
     def add(rule,ok,detail):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
+    if sc.duel and not sc.collide:
+        _evaluate_duel(sc,result,add,events)
+        result["events"]=sorted(events,key=lambda x:x["t"]); result["lint"]=lint
+        result["passed"]=all(l["ok"] or l["severity"]!="error" for l in lint)
+        result["warnings"]=[l for l in lint if not l["ok"] and l["severity"]=="warn"]
+        result["errors"]=[l for l in lint if not l["ok"] and l["severity"]=="error"]
+        return result
     if not sc.collide:
         result.update(events=events,lint=lint,passed=True); return result
     a,b=sc.collide; ea,eb=sc.entities[a],sc.entities[b]

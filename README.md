@@ -41,9 +41,14 @@ on collide(A, B) ->
 이름 | jump_out(vy=N, vx_rel=N, height=N)
 이름 | reach(대상, window=N, run=true|false, speed=N)
 이름 | dive(target=대상, window=a..b, speed=N)
+이름 | stance(자세) | strike(target=부위, arc=vertical|horizontal|diagonal, blade=N, dur=N, step=N, fumikomi=true)
+이름 | thrust/riposte(target=부위, lunge=true, blade=N, dur=N)
+이름 | draw_cut/cut_down(target=부위, blade=N, dur=N, step=N)
+이름 | parry/versetzen(contact=forte|mid_blade|tip|0..1, delay=N)
+이름 | guard(자세) / chiburi() / noto() / winden()
 ```
 
-미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인, strike/block,
+미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인,
 gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, detach 단독 문법,
 3D 물리 연산(물리는 2D x-y, z는 깊이 속성), 파편 생성(break_check 이벤트만), 복수 충돌.
 
@@ -105,3 +110,5 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 - 전파 계수·임계값·프리셋 수치는 전부 가정값
 - 스키마 토큰 수 미측정 (설계 목표 1,000 이내, 검증 안 함)
 - GitHub 공개·배포 안 함 (로컬 프로토타입)
+
+검격 어휘 판정: 2D 근사·가정 상수(몸 반폭 0.25m, 팔 리치 0.7m, 후미코미 +0.4m, 런지 +0.5m, 접촉 param forte=0.25/mid_blade=0.5/tip=0.95). lint 규칙 penetration/contact/timing. `test_duel.py`에 kendo vs fencing, iaido vs hema 매치 검증 포함.
