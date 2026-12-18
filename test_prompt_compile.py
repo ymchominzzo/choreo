@@ -151,6 +151,36 @@ def test_trace_unknown_and_determinism():
         pass
 
 
+def test_performance():
+    r = compile_prompt({"performance": {
+        "global": {"duration_s": 30, "aspect": "9:16",
+                   "appearance_lock": "같은 얼굴"},
+        "shots": [{"t_start": 0, "t_end": 8, "who": "주인공",
+                   "shot": "클로즈업",
+                   "physical": ["눈썹 안쪽이 천천히 올라감",
+                                "슬프다"],
+                   "facs": {"AU1": "B"},
+                   "forbidden": ["눈물이 떨어짐"]},
+                  {"who": "주인공", "facs": {"AU15": "C"}}],
+        "dialogue": [{"line": "괜찮아.", "pre_state": "시선 아래",
+                      "trigger_word": "괜찮아"}]}})
+    text = frags(r)
+    assert "[전역 제어]" in text and "duration_s: 30" in text
+    assert "[샷 타임라인 0–8초] 주인공, 클로즈업" in text
+    assert "[연기 제어 0–8초] 눈썹 안쪽이 천천히 올라감" in text
+    assert "[연기 제어 보조 FACS] 얼굴: 안쪽 눈썹이 올라감" in text
+    assert "[금지 조건 0–8초] 아직 아님: 눈물이 떨어짐" in text
+    assert '[대사] "괜찮아." (말하기 전: 시선 아래 → 트리거: 괜찮아)' in text
+    # abstract emotion word flagged, not silently compiled
+    assert losses(r, "performance.shots[0].physical[1]", "partial")
+    # shot without time / physical evidence flagged
+    assert losses(r, "performance.shots[1]", "partial")
+    assert losses(r, "performance.shots[1].physical", "partial")
+    assert losses(r, "performance.shots[1].facs", "partial")
+    # missing dialogue transition fields flagged
+    assert losses(r, "performance.dialogue[0].end_state", "partial")
+
+
 if __name__ == "__main__":
     test_character_weights()
     test_facs()
@@ -158,4 +188,5 @@ if __name__ == "__main__":
     test_contact()
     test_formation_timing()
     test_trace_unknown_and_determinism()
-    print("test_prompt_compile: PASS (6 groups)")
+    test_performance()
+    print("test_prompt_compile: PASS (7 groups)")

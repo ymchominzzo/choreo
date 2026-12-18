@@ -205,9 +205,18 @@ _FORMATION_VISUALS = {
     "two_rows": "앞줄과 뒷줄 두 줄로 선 대형",
 }
 
+# Abstract emotion labels: naming one is not a physical description.
+# In performance declarations they are flagged, never compiled as-is.
+_ABSTRACT_EMOTIONS = {
+    "슬프다", "슬픔", "기쁘다", "기쁨", "화나다", "분노", "무섭다",
+    "두려움", "행복하다", "행복", "놀랍다", "놀람", "역겹다", "혐오",
+    "sad", "happy", "angry", "afraid", "joyful", "surprised",
+}
+
 _KNOWN_TOP_KEYS = {
     "trace_id", "subject", "character_weights", "facs", "palette",
-    "contact", "formation", "timing", "extra_fragments", "negative",
+    "contact", "formation", "timing", "performance",
+    "extra_fragments", "negative",
 }
 
 
@@ -531,6 +540,173 @@ class _Compiler:
             self.fragments.append(phrase)
             self.quantized(f"formation.{field}", raw, label, what)
 
+    def performance(self, spec):
+        """Emotion acting decomposed physically (3-layer prompt).
+
+        Layer 1 global control, layer 2 shot timeline, layer 3 acting
+        control per shot. Abstract emotion words are flagged partial:
+        replace them with physical evidence (brow, mouth corner, jaw,
+        breath). Forbidden conditions ("not yet") shape the emotion
+        curve and compile verbatim as negative constraints. FACS is
+        auxiliary only -- natural-language physical description first.
+        Dialogue lines carry a state transition: pre-state, trigger
+        word, emphasis, gaze/body, breath/pause, end state.
+        """
+        if not isinstance(spec, dict):
+            self.lose("performance", spec, "must be an object", "dropped")
+            return
+        for k in sorted(set(spec) - {"global", "shots", "dialogue"},
+                        key=str):
+            self.lose(f"performance.{k}", spec[k],
+                      "unknown performance field", "dropped")
+        glob = spec.get("global")
+        if glob is not None:
+            if isinstance(glob, dict):
+                parts = [f"{k}: {glob[k]}" for k in sorted(glob, key=str)
+                         if isinstance(glob[k], (str, int, float))]
+                for k in sorted(glob, key=str):
+                    if not isinstance(glob[k], (str, int, float)):
+                        self.lose(f"performance.global.{k}", glob[k],
+                                  "global control value must be scalar",
+                                  "dropped")
+                if parts:
+                    self.fragments.append(
+                        "[전역 제어] " + ", ".join(parts))
+            else:
+                self.lose("performance.global", glob,
+                          "must be an object {duration_s, aspect, "
+                          "lighting, axis, appearance_lock}", "dropped")
+        shots = spec.get("shots")
+        if shots is not None:
+            if not isinstance(shots, list):
+                self.lose("performance.shots", shots,
+                          "must be a list", "dropped")
+            else:
+                for i, shot in enumerate(shots):
+                    self._perf_shot(i, shot)
+        dialogue = spec.get("dialogue")
+        if dialogue is not None:
+            if not isinstance(dialogue, list):
+                self.lose("performance.dialogue", dialogue,
+                          "must be a list", "dropped")
+            else:
+                for i, line in enumerate(dialogue):
+                    self._perf_dialogue(i, line)
+
+    def _check_abstract(self, source, text):
+        hits = [w for w in sorted(_ABSTRACT_EMOTIONS) if w in text]
+        if hits:
+            self.lose(source, text,
+                      "abstract emotion word(s) " + ", ".join(hits) +
+                      "; replace with physical evidence (brow, mouth "
+                      "corner, jaw tension, held breath)", "partial")
+        return hits
+
+    def _perf_shot(self, i, shot):
+        source = f"performance.shots[{i}]"
+        if not isinstance(shot, dict):
+            self.lose(source, shot, "shot must be an object", "dropped")
+            return
+        known = {"t_start", "t_end", "who", "shot", "physical",
+                 "facs", "forbidden"}
+        for k in sorted(set(shot) - known, key=str):
+            self.lose(f"{source}.{k}", shot[k],
+                      "unknown shot field", "dropped")
+        t0, t1 = shot.get("t_start"), shot.get("t_end")
+        if _is_number(t0) and _is_number(t1) and float(t1) > float(t0):
+            when = f"{t0}–{t1}초"
+        else:
+            when = "시간 미지정"
+            self.lose(source, {"t_start": t0, "t_end": t1},
+                      "shot needs numeric t_start < t_end (seconds); "
+                      "emotion timeline is per-second", "partial")
+        head = f"[샷 타임라인 {when}]"
+        if shot.get("who"):
+            head += f" {shot['who']}"
+        if shot.get("shot"):
+            head += f", {shot['shot']}"
+        self.fragments.append(head)
+        physical = shot.get("physical")
+        if isinstance(physical, list) and physical:
+            for j, item in enumerate(physical):
+                if isinstance(item, str) and item.strip():
+                    self._check_abstract(f"{source}.physical[{j}]", item)
+                    self.fragments.append(
+                        f"[연기 제어 {when}] {item.strip()}")
+                else:
+                    self.lose(f"{source}.physical[{j}]", item,
+                              "physical evidence must be a string",
+                              "dropped")
+        else:
+            self.lose(f"{source}.physical", physical,
+                      "no physical evidence declared; abstract "
+                      "emotion alone does not compile to acting",
+                      "partial")
+        if "facs" in shot:
+            before = len(self.fragments)
+            self.facs(shot["facs"])
+            # FACS is auxiliary: mark its fragments as such.
+            for idx in range(before, len(self.fragments)):
+                self.fragments[idx] = ("[연기 제어 보조 FACS] "
+                                       + self.fragments[idx])
+            if not (isinstance(physical, list) and physical):
+                self.lose(f"{source}.facs", shot["facs"],
+                          "FACS without natural-language physical "
+                          "description; natural language first, "
+                          "AU codes auxiliary", "partial")
+        forbidden = shot.get("forbidden")
+        if forbidden is not None:
+            if isinstance(forbidden, list):
+                for j, item in enumerate(forbidden):
+                    if isinstance(item, str) and item.strip():
+                        self.fragments.append(
+                            f"[금지 조건 {when}] 아직 아님: "
+                            f"{item.strip()}")
+                    else:
+                        self.lose(f"{source}.forbidden[{j}]", item,
+                                  "forbidden condition must be a "
+                                  "string", "dropped")
+            else:
+                self.lose(f"{source}.forbidden", forbidden,
+                          "must be a list of strings", "dropped")
+
+    def _perf_dialogue(self, i, line):
+        source = f"performance.dialogue[{i}]"
+        if not isinstance(line, dict):
+            self.lose(source, line, "dialogue line must be an object",
+                      "dropped")
+            return
+        fields = [("pre_state", "말하기 전"), ("trigger_word", "트리거"),
+                  ("emphasis", "강조"), ("gaze_body", "시선·몸"),
+                  ("breath_pause", "호흡·멈춤"),
+                  ("end_state", "종료 상태")]
+        for k in sorted(set(line) - {"line"} - {f for f, _ in fields},
+                        key=str):
+            self.lose(f"{source}.{k}", line[k],
+                      "unknown dialogue field", "dropped")
+        text = line.get("line")
+        if not (isinstance(text, str) and text.strip()):
+            self.lose(f"{source}.line", text,
+                      "dialogue line text required", "dropped")
+            return
+        parts = []
+        for field, label in fields:
+            v = line.get(field)
+            if isinstance(v, str) and v.strip():
+                self._check_abstract(f"{source}.{field}", v)
+                parts.append(f"{label}: {v.strip()}")
+            else:
+                self.lose(f"{source}.{field}", v,
+                          "dialogue state transition field missing; "
+                          "declare pre-state, trigger, emphasis, "
+                          "gaze/body, breath/pause, end state",
+                          "partial")
+        frag = "[대사] \"" + text.strip() + "\""
+        if parts:
+            frag += " (" + " → ".join(parts) + ")"
+        self.fragments.append(frag)
+
+
     def timing(self, spec):
         if not isinstance(spec, dict):
             self.lose("timing", spec, "must be an object", "dropped")
@@ -634,6 +810,9 @@ def compile_prompt(spec):
     formation {type, members, spacing_m?, depth_m?},
     timing {cadence, anticipation_ms, recovery_ms, strike_frames,
     impact_hold_frames, bpm, duration_s, fps},
+    performance {global, shots[{t_start, t_end, who, shot,
+    physical[], facs?, forbidden[]}], dialogue[{line, pre_state,
+    trigger_word, emphasis, gaze_body, breath_pause, end_state}]},
     extra_fragments [str] (verbatim), negative [str] (verbatim).
     Any other key is recorded in unsupported, never silently ignored.
     """
@@ -659,6 +838,8 @@ def compile_prompt(spec):
         c.formation(spec["formation"])
     if "timing" in spec:
         c.timing(spec["timing"])
+    if "performance" in spec:
+        c.performance(spec["performance"])
     for field, prefix in (("extra_fragments", ""), ("negative", "피할 것: ")):
         if field not in spec:
             continue
