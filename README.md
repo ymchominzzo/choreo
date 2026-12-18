@@ -50,7 +50,10 @@ on collide(A, B) ->
 이름 | thrust/riposte(target=부위, lunge=true, blade=N, dur=N)
 이름 | draw_cut/cut_down(target=부위, blade=N, dur=N, step=N)
 이름 | parry/versetzen(contact=forte|mid_blade|tip|0..1, delay=N)
-이름 | guard(자세) / chiburi() / noto() / winden()
+이름 | punch/elbow/knee/pommel/shield_bash/grapple(target=부위, step=N, dur=N)  # 근접 박투, 자체 리치 기본값
+이름 | net_cast(target=부위, dur=N)  # 그물 투척, 리치 2.2m 가정
+이름 | deflect/shield_block/disarm(contact=shield|forearm|wrist|hand, delay=N)
+이름 | guard(자세) / chiburi() / noto() / winden() / clinch() / escape() / shield_guard() / ready()
 ```
 
 미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
@@ -116,7 +119,7 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 - 스키마 토큰 수 미측정 (설계 목표 1,000 이내, 검증 안 함)
 - GitHub 공개·배포 안 함 (로컬 프로토타입)
 
-검격 어휘 판정: 2D 근사·가정 상수(몸 반폭 0.25m, 팔 리치 0.7m, 후미코미 +0.4m, 런지 +0.5m, 접촉 param forte=0.25/mid_blade=0.5/tip=0.95). lint 규칙 penetration/contact/timing. `test_duel.py`에 kendo vs fencing, iaido vs hema 매치 검증 포함.
+검격 어휘 판정: 2D 근사·가정 상수(몸 반폭 0.25m, 팔 리치 0.7m, 후미코미 +0.4m, 런지 +0.5m, 접촉 param forte=0.25/mid_blade=0.5/tip=0.95, shield=0.35/forearm=0.45/wrist=0.35/hand=0.30, 근접 리치 punch=0.75/elbow=0.50/knee=0.65/pommel=0.80/shield_bash=0.70/grapple=0.60m). lint 규칙 penetration/contact/timing. `test_duel.py`에 kendo vs fencing, iaido vs hema, gladiator vs hema, krav-maga vs kendo 매치 검증 포함.
 
 ## 기계 개체 (machine morphology)
 

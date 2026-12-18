@@ -322,6 +322,16 @@ class Scene:
         self.entity_lines={}
         self.duel=[]  # ordered dicts: strike/parry/pose actions
 
+# Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
+# holding a sword) carry their own short reach defaults; see CLOSE_REACH.
+STRIKE_VERBS={"strike","thrust","draw_cut","cut_down","riposte",
+              "punch","elbow","knee","pommel","shield_bash","grapple","net_cast"}
+PARRY_VERBS={"parry","block","versetzen","deflect","shield_block","disarm"}
+POSE_VERBS={"stance","guard","chiburi","noto","winden","move",
+            "clinch","escape","shield_guard","ready"}
+CLOSE_REACH={"punch":0.75,"elbow":0.50,"knee":0.65,"pommel":0.80,
+             "shield_bash":0.70,"grapple":0.60}  # metres, assumptions
+
 def parse(dsl):
     sc=Scene()
     for lineno, raw in enumerate(dsl.splitlines(), 1):
@@ -435,13 +445,15 @@ def parse(dsl):
                 mm=re.match(r"(\w+)\((.*)\)",seg)
                 if not mm: ok=False; break
                 verb,args=mm.group(1),_params(mm.group(2))
-                if verb in ("strike","thrust","draw_cut","cut_down","riposte"):
+                if verb in STRIKE_VERBS:
                     args.setdefault("arc","thrust" if verb in ("thrust","riposte") else
-                                    "horizontal" if verb=="draw_cut" else "vertical")
+                                    "horizontal" if verb=="draw_cut" else
+                                    "close" if verb in CLOSE_REACH else
+                                    "net" if verb=="net_cast" else "vertical")
                     sc.duel.append(dict(kind="strike",actor=actor,verb=verb,**args))
-                elif verb in ("parry","block","versetzen"):
+                elif verb in PARRY_VERBS:
                     sc.duel.append(dict(kind="parry",actor=actor,verb=verb,**args))
-                elif verb in ("stance","guard","chiburi","noto","winden","move"):
+                elif verb in POSE_VERBS:
                     sc.duel.append(dict(kind="pose",actor=actor,verb=verb,**args))
                 else:
                     ok=False; break
@@ -510,7 +522,11 @@ def check(dsl):
                                 machine_variants=sorted(MACHINE_VARIANTS),
                                 locomotion=sorted(LOCOMOTIONS),
                                 easing=sorted(EASINGS),
-                                camera_move=sorted(CAMERA_MOVES)))
+                                camera_move=sorted(CAMERA_MOVES),
+                                strike_verbs=sorted(STRIKE_VERBS),
+                                parry_verbs=sorted(PARRY_VERBS),
+                                pose_verbs=sorted(POSE_VERBS),
+                                contact=sorted(CONTACT_PARAM)))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -528,7 +544,8 @@ def _chain_to(sc, root, target):
 # arm reach 0.7 m, default blade 1.1 m, default strike duration 0.35 s.
 # Contact param: 0 = guard/grip, 1 = tip. Parry names: forte=0.25,
 # mid_blade=0.5, tip=0.95; numeric contact= also accepted.
-CONTACT_PARAM={"forte":0.25,"mid_blade":0.5,"mid":0.5,"tip":0.95}
+CONTACT_PARAM={"forte":0.25,"mid_blade":0.5,"mid":0.5,"tip":0.95,
+               "shield":0.35,"forearm":0.45,"wrist":0.35,"hand":0.30}
 def _evaluate_duel(sc,result,add,events):
     t=0.0; pending=None  # strike awaiting parry resolution
     def resolve(strike,parry):
@@ -541,7 +558,10 @@ def _evaluate_duel(sc,result,add,events):
             add("timing",False,f"{atk} strike has no defender"); return
         xa=sc.entities[atk]["pos"][0]; xd=sc.entities[dfn]["pos"][0]
         gap=abs(xd-xa)
-        blade=float(strike.get("blade",1.1)); reach=0.7+blade
+        if "reach" in strike: reach=float(strike["reach"])
+        elif strike["verb"] in CLOSE_REACH: reach=CLOSE_REACH[strike["verb"]]
+        elif strike["verb"]=="net_cast": reach=2.2  # thrown net, assumption
+        else: reach=0.7+float(strike.get("blade",1.1))
         dur=float(strike.get("dur",0.35))
         if str(strike.get("fumikomi","")).lower()=="true": reach+=0.4
         if str(strike.get("lunge","")).lower()=="true": reach+=0.5
@@ -570,7 +590,8 @@ def _evaluate_duel(sc,result,add,events):
         # deflection capacity falls off toward the tip (lever assumption)
         capacity=1.0-param
         pen=0.0 if (not late and capacity>=0.3) else round(min(overshoot,0.5)*(0.6 if late else 0.3),3)
-        ev.update(outcome="parried" if pen==0 else "parry_failed",
+        disarmed = parry.get("verb")=="disarm" and not late and pen==0
+        ev.update(outcome="disarmed" if disarmed else "parried" if pen==0 else "parry_failed",
                   contact_param=param,parry_delay_s=delay,penetration_m=pen)
         events.append(ev)
         add("contact",0.2<=param<=0.8,f"{dfn} parry contact_param={param}")
