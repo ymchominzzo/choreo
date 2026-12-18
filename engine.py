@@ -9,12 +9,84 @@ import math, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn"}),
 }
+# --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
+# machine = rigid body + joint chain hybrid. Variants fix a default
+# locomotion; DSL may override with locomotion=. Tools attach via attach().
+MORPHOLOGY_PRESETS = {
+    "biped":     dict(locomotion="legs",  joints=15),
+    "quadruped": dict(locomotion="legs",  joints=20),
+    "serpent":   dict(locomotion="slither", joints=24),
+    "arachnid":  dict(locomotion="legs",  joints=32),
+    "avian":     dict(locomotion="wings", joints=12),
+    "aquatic":   dict(locomotion="fins",  joints=10),
+    "rigid":     dict(locomotion="none",  joints=0),
+    "machine":   dict(locomotion="wheels", joints=4),
+}
+MACHINE_VARIANTS = {
+    "vehicle":   dict(locomotion="wheels", joints=2),   # steering + suspension proxy
+    "train":     dict(locomotion="rail",   joints=1),   # bogie articulation proxy
+    "mecha":     dict(locomotion="legs",   joints=18),
+    "robot_arm": dict(locomotion="fixed",  joints=6),
+    "tank":      dict(locomotion="tracks", joints=2),
+}
+LOCOMOTIONS = {"legs","wheels","tracks","rail","fixed","wings","fins","slither","none"}
+
+# --- Style packs: lens + physics dial + timing/easing + camera move bundle ---
+# Explicit physics/lens declarations in the DSL win over the style pack.
+# Timing/easing/camera apply at export (output layer), never in physics.
+STYLE_PACKS = {
+    "cinematic-duel":   dict(lens="tele85", physics="cinematic",
+                             easing="ease_out", camera_move="orbit",
+                             speed_ramp="contact_slow"),
+    "ballroom-wide":    dict(lens="wide24", physics="cinematic",
+                             easing="ease_in_out", camera_move="dolly",
+                             speed_ramp="none"),
+    "breakdance-close": dict(lens="wide24", physics="cartoon",
+                             easing="ease_out_back", camera_move="low_orbit",
+                             speed_ramp="freeze_hold"),
+    "machine-chase":    dict(lens="standard35", physics="realistic",
+                             easing="linear", camera_move="track",
+                             speed_ramp="none"),
+}
+EASINGS = {
+    "linear":       lambda u: u,
+    "ease_in":      lambda u: u * u,
+    "ease_out":     lambda u: 1 - (1 - u) ** 2,
+    "ease_in_out":  lambda u: u * u * (3 - 2 * u),
+    "ease_out_back": lambda u: 1 + 2.7 * (u - 1) ** 3 + 1.7 * (u - 1) ** 2,
+}
+CAMERA_MOVES = {"static","orbit","low_orbit","dolly","track"}
+
+def resolve_style(spec=None):
+    """spec: None | pack name | dict(preset=.., lens=.., physics=..,
+    easing=.., camera_move=.., speed_ramp=..) -> resolved style dict or None."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        spec = {"preset": spec}
+    name = spec.get("preset")
+    if name is not None and name not in STYLE_PACKS:
+        raise ValueError(f"unknown style pack {name}; known={sorted(STYLE_PACKS)}")
+    out = dict(STYLE_PACKS[name]) if name else {}
+    for k in ("lens", "physics", "easing", "camera_move", "speed_ramp"):
+        if k in spec:
+            out[k] = str(spec[k])
+    if out.get("easing", "linear") not in EASINGS:
+        raise ValueError(f"unknown easing {out.get('easing')}; known={sorted(EASINGS)}")
+    if out.get("camera_move", "static") not in CAMERA_MOVES:
+        raise ValueError(f"unknown camera_move {out.get('camera_move')}; known={sorted(CAMERA_MOVES)}")
+    if out.get("physics") is not None and out["physics"] not in PRESETS:
+        raise ValueError(f"unknown physics preset {out['physics']}")
+    out.setdefault("easing", "linear"); out.setdefault("camera_move", "static")
+    out.setdefault("speed_ramp", "none")
+    return {"preset": name or "custom", **out}
+
 # attach propagation coefficients (assumptions from sim)
 STIFFNESS = {"rider":0.6, "bowl":0.8}   # by entity name fallback 0.8
 SLOSH = 1.2
@@ -81,9 +153,39 @@ def project(point, lens, camera=None):
                 in_frame=bool(0 <= px <= IMAGE_PX[0] and 0 <= py <= IMAGE_PX[1]),
                 normalized=[round(ud, 4), round(vd, 4)])
 
-def build_frames(result, lens_spec=None, camera=None):
+def _camera_at(cam, style, u):
+    """Camera pos at normalized time u under the style camera move.
+    Output layer only. Moves are deterministic proxies (assumptions):
+    orbit = +-12 deg arc, low_orbit = same at 0.6 m height, dolly = z -6 m,
+    track = x +4 m across the clip."""
+    base = {**DEFAULT_CAMERA, **(cam or {})}
+    if not style or style.get("camera_move", "static") == "static":
+        return base
+    ease = EASINGS[style.get("easing", "linear")]
+    v = min(max(ease(min(max(u, 0.0), 1.0)), 0.0), 1.0)
+    x, y, z = base["pos"]
+    move = style["camera_move"]
+    if move in ("orbit", "low_orbit"):
+        ang = math.radians(-12 + 24 * v)
+        r = abs(z) or 20.0
+        pos = (x + r * math.sin(ang), 0.6 if move == "low_orbit" else y,
+               -r * math.cos(ang))
+    elif move == "dolly":
+        pos = (x, y, z + 6.0 * v)
+    elif move == "track":
+        pos = (x - 2.0 + 4.0 * v, y, z)
+    else:
+        pos = (x, y, z)
+    return {**base, "pos": pos}
+
+def build_frames(result, lens_spec=None, camera=None, style_spec=None):
     """Frame JSON from a committed result: trajectory entity moves, others at
-    declared world pos. Screen coords + blur added here, at output time only."""
+    declared world pos. Screen coords + blur added here, at output time only.
+    Style (pack name/dict) supplies lens/camera-move/easing when not given
+    explicitly; physics results are never recomputed here."""
+    style = resolve_style(style_spec) if style_spec is not None else result.get("style")
+    if lens_spec is None and result.get("lens") is None and style:
+        lens_spec = style.get("lens")
     lens = resolve_lens(lens_spec if lens_spec is not None else result.get("lens"))
     cam = camera or result.get("camera")
     positions = result.get("positions", {})
@@ -91,18 +193,106 @@ def build_frames(result, lens_spec=None, camera=None):
     mover = result.get("trajectory_entity")
     frames = []
     times = [p["t"] for p in traj] or [0.0]
+    t_span = (times[-1] - times[0]) or 1.0
     for i, t in enumerate(times):
+        u = (t - times[0]) / t_span if len(times) > 1 else 0.0
+        frame_cam = _camera_at(cam, style, u)
         ents = {}
         for name, pos in positions.items():
             world = list(pos)
             if name == mover and traj:
                 world = [traj[i]["x"], traj[i]["y"], traj[i].get("z", pos[2])]
-            proj = project(world, lens, cam)
+            proj = project(world, lens, frame_cam)
             ents[name] = dict(world=[round(w, 3) for w in world], **proj)
-        frames.append(dict(t=t, entities=ents))
+        frame = dict(t=t, entities=ents)
+        if style:
+            frame["camera_pos"] = [round(c, 3) for c in frame_cam["pos"]]
+            frame["eased_u"] = round(EASINGS[style["easing"]](u), 4)
+        frames.append(frame)
     return dict(lens={**lens, "sensor_mm": list(SENSOR_MM), "image_px": list(IMAGE_PX)},
                 camera={"pos": list((cam or DEFAULT_CAMERA)["pos"]),
                         "focus_m": (cam or {}).get("focus_m")},
+                style=style, frames=frames)
+
+def build_previz(result, lens_spec=None, camera=None, style_spec=None):
+    """Previz data passes (no renderer): per frame, skeleton nodes/edges,
+    depth order (far->near), pose labels, clay bbox proxy. All values are
+    derived from committed positions/events; joint offsets are proxies."""
+    style = resolve_style(style_spec) if style_spec is not None else result.get("style")
+    if lens_spec is None and result.get("lens") is None and style:
+        lens_spec = style.get("lens")
+    lens = resolve_lens(lens_spec if lens_spec is not None else result.get("lens"))
+    cam = camera or result.get("camera")
+    positions = result.get("positions", {})
+    morphology = result.get("morphology", {})
+    attachments = result.get("attachments", [])
+    events = result.get("events", [])
+    traj = result.get("trajectory", [])
+    mover = result.get("trajectory_entity")
+    if traj:
+        times = [p["t"] for p in traj]
+    elif events:
+        times = sorted({e["t"] for e in events})
+    else:
+        times = [0.0]
+    t_span = (times[-1] - times[0]) or 1.0
+    def pose_at(name, t):
+        label = "idle"
+        for e in events:
+            if e["t"] > t + 1e-9:
+                break
+            if e.get("actor") == name:
+                label = e.get("verb") or e["type"]
+            elif e.get("defender") == name:
+                label = e.get("outcome") or label
+            elif e.get("entity") == name:
+                label = e["type"]
+        return label
+    frames = []
+    for i, t in enumerate(times):
+        u = (t - times[0]) / t_span if len(times) > 1 else 0.0
+        frame_cam = _camera_at(cam, style, u)
+        ents = {}
+        for name, pos in positions.items():
+            world = list(pos)
+            if name == mover and traj:
+                world = [traj[i]["x"], traj[i]["y"], traj[i].get("z", pos[2])]
+            ents[name] = dict(world=[round(w, 3) for w in world],
+                              **project(world, lens, frame_cam))
+        # skeleton pass: root node per entity + synthetic joint chain proxy
+        nodes, edges = [], []
+        for name, ent in ents.items():
+            joints = int(morphology.get(name, {}).get("joints", 0))
+            scr = ent["screen"]
+            nodes.append(dict(id=name, entity=name, joint="root", screen=scr))
+            for j in range(joints):
+                nodes.append(dict(
+                    id=f"{name}.j{j}", entity=name, joint=f"j{j}", proxy=True,
+                    screen=[round(scr[0] + 8 * (j + 1), 1), scr[1]] if scr else None))
+                edges.append([name if j == 0 else f"{name}.j{j-1}", f"{name}.j{j}"])
+        for child, parent in attachments:
+            if child in ents and parent in ents:
+                edges.append([parent, child])
+        depth_order = sorted(ents, key=lambda n: -(ents[n]["depth_m"] or 0))
+        clay = {}
+        for name, ent in ents.items():
+            scale = morphology.get(name, {}).get("scale", 1.0)
+            r = round(60.0 * scale / max(ent["depth_m"] or 20.0, 1.0) * 10, 1)
+            clay[name] = (dict(bbox=[round(ent["screen"][0] - r, 1),
+                                     round(ent["screen"][1] - r, 1),
+                                     round(ent["screen"][0] + r, 1),
+                                     round(ent["screen"][1] + r, 1)])
+                          if ent["screen"] else dict(bbox=None))
+        frames.append(dict(
+            t=t,
+            skeleton=dict(nodes=nodes, edges=edges),
+            depth=dict(order_far_to_near=depth_order,
+                       depth_m={n: ents[n]["depth_m"] for n in depth_order}),
+            pose={n: pose_at(n, t) for n in ents},
+            clay=clay))
+    return dict(passes=["skeleton", "depth", "pose", "clay"], style=style,
+                lens={**lens, "sensor_mm": list(SENSOR_MM),
+                      "image_px": list(IMAGE_PX)},
                 frames=frames)
 
 def _params(s):
@@ -115,7 +305,8 @@ def _params(s):
 
 class Scene:
     def __init__(self):
-        self.preset="realistic"; self.overrides={}
+        self.preset="realistic"; self.preset_explicit=False; self.overrides={}
+        self.style=None; self.style_line=None
         self.entities={}   # name -> dict(kind,preset,mass,scale,exaggerate,break_at,pos,vel)
         self.attachments=[] # (child,parent)
         self.moves={}       # name -> (t0,t1,dir,speed)
@@ -126,19 +317,35 @@ class Scene:
         self.lens=None      # declared lens spec (output layer only)
         self.camera=None    # declared camera dict(pos,focus_m)
         self.unsupported=[]
+        self.unsupported_detail=[]  # {line, text, reason}
+        self.parse_errors=[]        # {line, text, reason}
+        self.entity_lines={}
         self.duel=[]  # ordered dicts: strike/parry/pose actions
 
 def parse(dsl):
     sc=Scene()
-    for raw in dsl.splitlines():
+    for lineno, raw in enumerate(dsl.splitlines(), 1):
         line=raw.split("#")[0].strip().rstrip(";")
         if not line or line in ("}",) or line.startswith("scene "):
             continue
         m=re.match(r"physics\s+(.*)",line)
         if m:
             p=_params(m.group(1))
-            if "preset" in p: sc.preset=str(p.pop("preset"))
+            if "preset" in p:
+                sc.preset=str(p.pop("preset")); sc.preset_explicit=True
             sc.overrides=p; continue
+        m=re.match(r"style\s+(.*)",line)
+        if m:
+            rest=m.group(1).strip()
+            p=_params(rest)
+            if not p:
+                sc.style=rest
+            else:
+                # bare pack name may precede key=value overrides
+                bare=rest.split()[0]
+                if "=" not in bare: p.setdefault("preset",bare)
+                sc.style={k:str(v) for k,v in p.items()}
+            sc.style_line=lineno; continue
         m=re.match(r"lens\s+(.*)",line)
         if m:
             p=_params(m.group(1))
@@ -157,7 +364,34 @@ def parse(dsl):
         m=re.match(r"(actor|prop)\s+(\w+)\s*=\s*(\w+)\((.*)\)",line)
         if m:
             p=_params(m.group(4))
-            sc.entities[m.group(2)]=dict(kind=m.group(1),preset=m.group(3),
+            name,preset=m.group(2),m.group(3)
+            variant=str(p["variant"]) if "variant" in p else None
+            if preset in MACHINE_VARIANTS:  # vehicle/train/mecha/robot_arm/tank
+                variant,variant_def=preset,MACHINE_VARIANTS[preset]
+                preset="machine"
+            elif preset=="machine":
+                variant_def=MACHINE_VARIANTS.get(variant,{})
+            else:
+                variant_def={}
+            base={**MORPHOLOGY_PRESETS.get(preset,{}),**variant_def}
+            if name in sc.entities:
+                sc.parse_errors.append(dict(line=lineno,text=line,
+                    reason=f"duplicate entity {name}"))
+            # validate declaration itself so a later duplicate cannot hide it
+            if preset not in MORPHOLOGY_PRESETS:
+                sc.parse_errors.append(dict(line=lineno,text=line,
+                    reason=f"unknown morphology preset {preset}"))
+            if variant is not None and variant not in MACHINE_VARIANTS:
+                sc.parse_errors.append(dict(line=lineno,text=line,
+                    reason=f"unknown machine variant {variant}"))
+            _loco=str(p.get("locomotion",base.get("locomotion","none")))
+            if _loco not in LOCOMOTIONS:
+                sc.parse_errors.append(dict(line=lineno,text=line,
+                    reason=f"unknown locomotion {_loco}"))
+            sc.entity_lines[name]=lineno
+            sc.entities[name]=dict(kind=m.group(1),preset=preset,variant=variant,
+                locomotion=str(p.get("locomotion",base.get("locomotion","none"))),
+                joints=int(p.get("joints",base.get("joints",0))),
                 mass=p.get("mass"),scale=p.get("scale",1.0),
                 exaggerate=p.get("exaggerate",1.0),break_at=p.get("break_at"),
                 pos=(0.0,0.0,p.get("z",0.0)),vel=0.0)
@@ -214,9 +448,69 @@ def parse(dsl):
             if ok and actor in sc.entities: continue
             # unknown actor/verb: roll back partial actions from this line
             del sc.duel[_before:]
-            sc.unsupported.append(line); continue
+            reason=(f"unknown actor {actor}" if actor not in sc.entities
+                    else "unknown verb in pipe chain")
+            sc.unsupported.append(line)
+            sc.unsupported_detail.append(dict(line=lineno,text=line,reason=reason))
+            continue
         sc.unsupported.append(line)
+        sc.unsupported_detail.append(dict(line=lineno,text=line,
+                                          reason="unrecognized statement"))
     return sc
+
+def check(dsl):
+    """Grammar/semantic check without evaluating physics. Returns JSON-able
+    dict: ok, errors/warnings with 1-based line numbers, known vocabulary."""
+    sc=parse(dsl)
+    errors=list(sc.parse_errors)
+    errors+= [dict(d) for d in sc.unsupported_detail]
+    warnings=[]
+    def err(line,text,reason): errors.append(dict(line=line,text=text,reason=reason))
+    if sc.preset_explicit and sc.preset not in PRESETS:
+        err(None,"physics",f"unknown physics preset {sc.preset}; known={sorted(PRESETS)}")
+    style=None
+    if sc.style is not None:
+        try: style=resolve_style(sc.style)
+        except ValueError as ex: err(sc.style_line,f"style {sc.style}",str(ex))
+    if isinstance(sc.lens,str) and sc.lens not in LENS_PRESETS:
+        err(None,f"lens {sc.lens}",f"unknown lens preset; known={sorted(LENS_PRESETS)}")
+    if isinstance(sc.lens,dict) and sc.lens.get("preset") not in (None,*LENS_PRESETS):
+        err(None,"lens",f"unknown lens preset {sc.lens.get('preset')}")
+    for name,ent in sc.entities.items():
+        ln=sc.entity_lines.get(name)
+        # preset/variant/locomotion validated at parse time (see parse())
+        if ent["joints"]<0:
+            err(ln,name,"joints must be >= 0")
+        if ent["mass"] is not None and float(ent["mass"])<=0:
+            err(ln,name,"mass must be > 0")
+        if float(ent["scale"])<=0:
+            err(ln,name,"scale must be > 0")
+        if ent["locomotion"]=="fixed" and name in sc.moves:
+            err(ln,name,"fixed-locomotion machine cannot move")
+    for child,parent in sc.attachments:
+        for n in (child,parent):
+            if n not in sc.entities:
+                err(None,f"attach({child}, {parent})",f"unknown entity {n}")
+    for name in sc.moves:
+        if name not in sc.entities:
+            err(None,name,f"move for unknown entity {name}")
+    if sc.collide:
+        for n in sc.collide:
+            if n not in sc.entities:
+                err(None,f"collide{sc.collide}",f"unknown entity {n}")
+            elif sc.entities[n]["mass"] is None:
+                err(sc.entity_lines.get(n),n,"collide entity needs mass")
+    if not sc.entities:
+        warnings.append(dict(line=None,text="",reason="no entities declared"))
+    return dict(ok=not errors,errors=errors,warnings=warnings,
+                entities=list(sc.entities),style=style,
+                vocabulary=dict(physics=sorted(PRESETS),lens=sorted(LENS_PRESETS),
+                                style=sorted(STYLE_PACKS),
+                                morphology=sorted(MORPHOLOGY_PRESETS),
+                                machine_variants=sorted(MACHINE_VARIANTS),
+                                locomotion=sorted(LOCOMOTIONS),
+                                easing=sorted(EASINGS),
+                                camera_move=sorted(CAMERA_MOVES)))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -300,16 +594,31 @@ def _evaluate_duel(sc,result,add,events):
 
 
 def evaluate(sc):
-    if sc.preset not in PRESETS: raise ValueError(f"unknown preset {sc.preset}")
-    P=dict(PRESETS[sc.preset]); sev=P.pop("severity")
+    style=resolve_style(sc.style)  # raises on unknown pack/easing/camera
+    # explicit physics declaration wins over the style pack's physics dial
+    preset=sc.preset if sc.preset_explicit else (style or {}).get("physics",sc.preset)
+    if preset not in PRESETS: raise ValueError(f"unknown preset {preset}")
+    P=dict(PRESETS[preset]); sev=P.pop("severity")
     if "restitution" in sc.overrides: P["e"]=sc.overrides["restitution"]
     if "shake_threshold" in sc.overrides: P["threshold"]=sc.overrides["shake_threshold"]
-    lint=[]; events=[]; result={"preset":sc.preset,"entities":list(sc.entities),
+    tools={}
+    for child,parent in sc.attachments: tools.setdefault(parent,[]).append(child)
+    morphology={n:dict(preset=e["preset"],variant=e["variant"],
+                       locomotion=e["locomotion"],joints=e["joints"],
+                       scale=e["scale"],tools=tools.get(n,[]))
+                for n,e in sc.entities.items()}
+    lint=[]; events=[]; result={"preset":preset,"entities":list(sc.entities),
                                 "attachments":sc.attachments,"unsupported":sc.unsupported,
                                 "positions":{n:list(e["pos"]) for n,e in sc.entities.items()},
-                                "lens":sc.lens,"camera":sc.camera}
+                                "lens":sc.lens,"camera":sc.camera,
+                                "style":style,"morphology":morphology}
     def add(rule,ok,detail):
         lint.append(dict(rule=rule,ok=bool(ok),severity=sev[rule],detail=detail))
+    for name,ent in sc.entities.items():
+        if ent["locomotion"]=="fixed" and name in sc.moves:
+            add("machine",False,f"{name} fixed-locomotion machine cannot move")
+        if ent["locomotion"] not in LOCOMOTIONS:
+            add("machine",False,f"{name} unknown locomotion {ent['locomotion']}")
     if sc.duel and not sc.collide:
         _evaluate_duel(sc,result,add,events)
         result["events"]=sorted(events,key=lambda x:x["t"]); result["lint"]=lint
@@ -318,7 +627,11 @@ def evaluate(sc):
         result["errors"]=[l for l in lint if not l["ok"] and l["severity"]=="error"]
         return result
     if not sc.collide:
-        result.update(events=events,lint=lint,passed=True); return result
+        result.update(events=events,lint=lint,
+                      passed=all(l["ok"] or l["severity"]!="error" for l in lint),
+                      warnings=[l for l in lint if not l["ok"] and l["severity"]=="warn"],
+                      errors=[l for l in lint if not l["ok"] and l["severity"]=="error"])
+        return result
     a,b=sc.collide; ea,eb=sc.entities[a],sc.entities[b]
     m1,v1,m2,v2=ea["mass"],ea["vel"],eb["mass"],eb["vel"]; e=P["e"]
     v1p=(m1*v1+m2*v2+m2*e*(v2-v1))/(m1+m2)

@@ -11,24 +11,29 @@ cd ~/workspace/proactivity/motion-mcp-prototype
 PYTHONPATH=./vendor python3 server.py        # MCP stdio 서버
 PYTHONPATH=./vendor python3 test_client.py   # MCP 클라이언트 테스트
 PYTHONPATH=./vendor python3 test_lens.py     # 렌즈 출력 층 테스트
+PYTHONPATH=./vendor python3 test_machine_style.py  # 기계/스타일/프리비즈/check 테스트
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 (server.py가 vendor 경로를 스스로 추가하므로 PYTHONPATH 불필요).
 
-## 도구 4개
+## 도구 5개
 
 | 도구 | 인자 | 역할 |
 |---|---|---|
 | `eval` | `dsl: str` | DSL 실행+lint. 차단 오류 시 롤백(committed=false) |
+| `check` | `dsl: str` | 문법·의미 검사만(물리 실행·상태 변경 없음). 오류 줄 번호 포함 JSON |
 | `inspect` | 없음 | 커밋된 씬 상태·이벤트·lint 조회 |
 | `tx` | `action=snapshot\|restore\|list`, `name` | 스냅샷 관리 |
-| `export` | `path` (선택), `lens` (선택) | 타임라인 JSON + 렌즈 투영 프레임 저장 또는 인라인 반환 |
+| `export` | `path`, `lens`, `style`, `passes` (전부 선택) | 타임라인 JSON + 렌즈 투영 프레임. `style`=팩 이름으로 export 시점 교체, `passes=previz`면 skeleton/depth/pose/clay 패스 추가 |
 
 ## DSL 부분집합 (실제 파싱되는 것만)
 
 ```
 physics preset=realistic|cinematic|cartoon [restitution=N] [shake_threshold=N]
+style cinematic-duel|ballroom-wide|breakdance-close|machine-chase [lens=..] [physics=..] [easing=..] [camera_move=..]
+actor 이름 = machine(variant=vehicle|train|mecha|robot_arm|tank, mass=N, locomotion=wheels|tracks|rail|legs|fixed, joints=N, scale=N)
+actor 이름 = vehicle|train|mecha|robot_arm|tank(mass=N, ...)   # machine 변형 축약형
 lens wide24|standard35|tele85|fisheye   (또는 lens preset=.. focal_mm=N k1=N k2=N aperture=N)
 camera at(x,y,z) [focus=N]
 actor 이름 = 프리셋(mass=N, scale=N, exaggerate=N, z=N)
@@ -48,7 +53,7 @@ on collide(A, B) ->
 이름 | guard(자세) / chiburi() / noto() / winden()
 ```
 
-미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인,
+미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
 gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, detach 단독 문법,
 3D 물리 연산(물리는 2D x-y, z는 깊이 속성), 파편 생성(break_check 이벤트만), 복수 충돌.
 
@@ -112,3 +117,30 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 - GitHub 공개·배포 안 함 (로컬 프로토타입)
 
 검격 어휘 판정: 2D 근사·가정 상수(몸 반폭 0.25m, 팔 리치 0.7m, 후미코미 +0.4m, 런지 +0.5m, 접촉 param forte=0.25/mid_blade=0.5/tip=0.95). lint 규칙 penetration/contact/timing. `test_duel.py`에 kendo vs fencing, iaido vs hema 매치 검증 포함.
+
+## 기계 개체 (machine morphology)
+
+강체+관절 혼합 프리셋. 변형별 기본 이동 방식: vehicle=wheels, train=rail,
+mecha=legs, robot_arm=fixed, tank=tracks. `locomotion=`·`joints=`로 덮어쓸 수 있고
+도구는 기존 `attach(도구, 기계.노드)`로 붙는다. fixed 기계가 move하면
+`machine` lint 오류. 결과 JSON `morphology`에 preset/variant/locomotion/joints/tools 포함.
+
+## 스타일 팩
+
+렌즈+물리 다이얼+타이밍/이징+카메라 움직임 묶음. DSL의 명시 `physics`/`lens`
+선언이 팩보다 우선한다. 카메라 움직임(orbit/low_orbit/dolly/track)과 이징은
+export 출력 층에서만 적용되며 물리 결과는 바뀌지 않는다.
+
+| 팩 | 렌즈 | 물리 | 이징 | 카메라 |
+|---|---|---|---|---|
+| cinematic-duel | tele85 | cinematic | ease_out | orbit |
+| ballroom-wide | wide24 | cinematic | ease_in_out | dolly |
+| breakdance-close | wide24 | cartoon | ease_out_back | low_orbit |
+| machine-chase | standard35 | realistic | linear | track |
+
+## 프리비즈 패스 / check
+
+`export(passes="previz")`: 프레임별 skeleton(노드/엣지, 관절은 프록시 오프셋),
+depth(먼→가까운 순서+깊이), pose(개체별 동작 라벨), clay(화면 bbox 프록시) JSON.
+렌더러 없이 데이터 패스만 낸다.
+`check(dsl)`: 물리 실행 없이 문법·의미 오류를 1부터 시작하는 줄 번호와 함께 반환.

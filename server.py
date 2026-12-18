@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Motion-lang MCP prototype server (stdio). Tools: eval/inspect/tx/export."""
+"""Motion-lang MCP prototype server (stdio). Tools: eval/check/inspect/tx/export."""
 import copy, json, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp.server.mcpserver import MCPServer
-from engine import parse, evaluate, build_frames
+from engine import parse, evaluate, build_frames, build_previz, check as engine_check
 
 mcp = MCPServer("choreo")
 state = {"dsl": None, "result": None, "snapshots": {}}
@@ -24,6 +24,12 @@ def eval(dsl: str) -> str:
     else:
         result = {**result, "committed": False, "rolled_back": True}
     return json.dumps(result, ensure_ascii=False)
+
+@mcp.tool()
+def check(dsl: str) -> str:
+    """Grammar/semantic check only (no physics, no state change).
+    Returns JSON: ok, errors/warnings with 1-based line numbers, vocabulary."""
+    return json.dumps(engine_check(dsl), ensure_ascii=False)
 
 @mcp.tool()
 def inspect() -> str:
@@ -55,25 +61,34 @@ def tx(action: str, name: str = "") -> str:
     return json.dumps({"error": f"unknown action {action}"}, ensure_ascii=False)
 
 @mcp.tool()
-def export(path: str = "", lens: str = "") -> str:
+def export(path: str = "", lens: str = "", style: str = "",
+           passes: str = "") -> str:
     """Export committed timeline JSON with lens-projected frames.
-    lens: preset name (wide24|standard35|tele85|fisheye); empty = scene-declared
-    lens or standard35. Projection is output-only; physics results unchanged.
+    lens: preset name (wide24|standard35|tele85|fisheye); empty = scene/style
+    lens or standard35. style: pack name (cinematic-duel|ballroom-wide|
+    breakdance-close|machine-chase) overriding the scene style at export.
+    passes: "previz" adds skeleton/depth/pose/clay data passes per frame.
+    Projection is output-only; physics results unchanged.
     Writes to path if given, else returns JSON inline."""
     if state["result"] is None:
         return json.dumps({"error": "no committed state"}, ensure_ascii=False)
     r = state["result"]
     try:
-        projected = build_frames(r, lens or None)
+        projected = build_frames(r, lens or None, style_spec=style or None)
+        previz = (build_previz(r, lens or None, style_spec=style or None)
+                  if passes == "previz" else None)
     except Exception as ex:
         return json.dumps({"error": str(ex)}, ensure_ascii=False)
     payload = {"scene": "choreo-prototype", "preset": r["preset"],
                "entities": r["entities"], "attachments": r["attachments"],
+               "morphology": r.get("morphology"), "style": projected["style"],
                "events": r["events"], "trajectory": r.get("trajectory", []),
                "landing": r.get("landing"),
                "lens": projected["lens"], "camera": projected["camera"],
                "frames": projected["frames"],
                "lint": r["lint"], "passed": r["passed"]}
+    if previz is not None:
+        payload["previz"] = previz
     if path:
         with open(path, "w") as f:
             json.dump(payload, f, ensure_ascii=False, indent=1)

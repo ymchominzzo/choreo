@@ -435,3 +435,21 @@ scene crash {
 ---
 
 콘솔 사실과 다른 점: 해당 없음(신규 설계 문서). 본 문서의 수치는 전부 목표치·예시이며 실측값이 아니다.
+
+## 12. 고도화 (2026-12-18): 기계·스타일·프리비즈 패스·check
+
+유사 레포에서 개념만 추출해 반영(코드 복사 없음): 프리비즈 패스 분리(clay/depth/pose),
+카메라 샷 선언, 문법 검사 JSON, 참조/장비 교체, 타이밍·이징 원칙.
+
+- **기계 개체**: morphology 프리셋 `machine`(강체+관절 혼합). 변형
+  vehicle(wheels)/train(rail)/mecha(legs)/robot_arm(fixed)/tank(tracks),
+  `locomotion=`·`joints=` 덮어쓰기, 도구는 attach로 부착. fixed 기계 이동은
+  `machine` lint 오류.
+- **스타일 팩**: `style` 선언으로 렌즈+물리 다이얼+이징+카메라 움직임 묶음
+  (cinematic-duel/ballroom-wide/breakdance-close/machine-chase).
+  명시 physics/lens 선언이 팩보다 우선. 카메라·이징은 export 출력 층 전용.
+- **프리비즈 패스**: export `passes=previz` 시 프레임별 skeleton(노드/엣지,
+  관절 프록시)/depth(먼→가까운 순서)/pose(동작 라벨)/clay(bbox 프록시) JSON.
+  렌더러 없는 데이터 패스이며 프록시 값은 실측이 아니다.
+- **check**: MCP 도구 `check(dsl)` 추가(도구 5개). 물리 실행·상태 변경 없이
+  문법·의미 오류를 줄 번호와 함께 JSON 반환.
