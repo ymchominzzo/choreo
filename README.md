@@ -446,3 +446,41 @@ share 구간·이름만 있는 색·합≠1 표시, 칼날 중간 접촉·관통
 `shot_to_camera`(스케일·앵글·리드룸→카메라, 가정값 표), `clip_transition`(J/L·매치·액션컷 인터페이스),
 `previz_to_stillframe`(screen px→stillframe at/size/depth), `identity_chain`(캐릭터→시트→오브제 연결),
 `COORDINATE_SYSTEMS`/`convert_time`(좌표·단위 통합표). 테스트: `python3 test_pipeline_bridge.py`.
+
+## Steel 병렬 구조 (steel_parallel.py, 2026-12-18)
+
+Steel의 병렬 방식(독립 월드 배치, 관절 트리 레벨 병렬, 유사 DOF
+그룹핑, 희소 초노드, 타이니 커널 패킹)을 Choreo 판정에 옮긴 층.
+전부 벡터합 한 틀로 묶인다: 골격 위치 = 루트 + 체인 오프셋 벡터합,
+변형(찌그러짐) = 가중 필드 벡터합, 면 = 원점 + u/v 벡터가 span하고
+법선·면적은 cross(u, v).
+
+- `forward_kinematics`/`level_batches`: 같은 깊이 관절은 독립 분기라
+  한 레벨이 병렬 단위. 체인 벡터합 기준형과 일치 검증.
+- `deform_points`: squash/stretch/bend는 코드 분기가 아니라 선언
+  벡터 차이. `face_from_vectors`/`grid_faces`: 퇴화 면은 숨기지
+  않고 `degenerate`로 보고.
+- `run_worlds`: 시드/다이얼 스윕 같은 독립 씬 변형을 월드 배치로.
+  딥카피 격리(월드 간 간섭 없음), 고정 용량(capacity) 초과 시 오류,
+  워커 수와 무관하게 입력 순서 결과.
+- `group_by_dof`/`choose_kernel`/`pack_tiny`/`supernode_chunks`:
+  유사 DOF 버킷, 작은 월드는 워프 레인(32) 패킹, 큰 개체 집합은
+  희소 초노드 구간 분할. 임계값(tiny ≤64, supernode ≥512)은 가정값.
+- `close_pairs_grid`/`collision_candidates`: 군중 근경 간격·충돌
+  광역 판정을 균일 그리드(초노드 셀)로. 결과는 전쌍과 정확히 같고
+  후보 열거만 줄어든다. 실측(test_steel_parallel.py): 3,000명
+  후보 8,425 vs 전쌍 4,498,500, 0.012초. 충돌 800개 후보 3,177 vs
+  319,600, 히트 전쌍과 동일. 전부 한 셀에 몰리면 전쌍으로 퇴화함을
+  명시한다. 현재 근경 캡 60(1,770쌍)에서는 어느 쪽도 무방하고,
+  캡을 올릴 때 쓰는 층이다.
+- `sync_step_batch`: 동일 (strength, tolerance, jitter) 개체를
+  파라미터 그룹 배치로. 수식은 engine 동기화 모델과 동일하고
+  노이즈는 입력으로 받아 순수·재현 가능하게 유지.
+
+한계: Python 판정 층이지 GPU 커널이 아니다. 워프/타이니/초노드는
+스케줄링·그룹핑 결정이며 하드웨어 주장이 아니다. 순수 Python
+수식에서는 스레드 이득이 없고, 실제 이득은 그리드 후보 축소와
+그룹핑이다. engine 본체에는 아직 배선하지 않았고 라이브러리 층이다
+(prompt_compile/pipeline_bridge와 같은 위치).
+테스트: `python3 test_steel_parallel.py` (전부 PASS, 기존
+test_sync/test_crowd도 통과).
