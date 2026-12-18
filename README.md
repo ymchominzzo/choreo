@@ -207,3 +207,7 @@ members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일
 - `bombard(a, b)`: 중심 착탄, 반경 내 인원 집계, 파편 운동량 보존 lint.
 - 검격 동사에도 spear/axe/bow/cannon 사용 가능.
 - 테스트: test_battle.py (30v30 앞줄 10쌍, 창 타격 10·도끼 0, 일제사격 블록 10/20, 포격 반경 내 18/30).
+
+## License
+
+PolyForm Noncommercial License 1.0.0. Noncommercial use only; commercial use is not permitted under this license. See [LICENSE](LICENSE).
