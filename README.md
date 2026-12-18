@@ -17,6 +17,7 @@ python3 test_formation.py  # 대형(formation) 문법 테스트 (vendor 불필�
 python3 test_multi.py      # 다중 얽힘(쌍검/1대2/3인전) 테스트 (vendor 불필요)
 python3 test_sync.py       # 동기화·발산 모델 테스트 (vendor 불필요)
 python3 test_crowd.py      # 군중 LOD·비균일 난수 변형 테스트 (vendor 불필요)
+python3 test_directing.py  # 연출 장부(축선/콘티/팔레트/타이밍) 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -71,6 +72,11 @@ sync preset=ensemble|battle [strength=N] [coupling=N] [jitter=N] [tolerance=N] [
 actor 이름 = 프리셋(..., sync_strength=N, tolerance=N, jitter=N)  # 개체별 오차 허용치·동기화 강도
 squad 이름(..., sync_strength=N, tolerance=N, jitter=N)
 crowd 이름(members=N, template=biped, seed=N, near_cap=60, mid_cap=N, width=N, depth=N, clusters=N, cluster_spread=N, height_mean=N, height_sd=N, speed_mean=N, speed_sd=N, flow_deg=N, colors=이름:가중|..., props=이름:가중|...)
+axis 개체A 개체B [side=left|right]  # 180도 축선 선언
+shot id(scale=extreme_wide|wide|medium_wide|medium|medium_close|close|extreme_close, cam_x=N, cam_y=N, cam_z=N, subject=개체, screen_side=left|right|center, start=상태, end=상태, purpose=목적, emphasis=개체, dur=N, axis_cross=true, neutral=true)
+palette 개체(colors=색:비중|..., tolerance=N)
+observed 개체(shot=id, colors=색:비중|...)  # 생성 결과 색 비중 측정값 입력
+timing(shot=id, cadence=1s|2s|3s, fps=N, anticipation_ms=N, strike_frames=N, recovery_ms=N, impact_hold_frames=N)
 ```
 
 미지원(파싱 안 됨, `unsupported` 배열로 반환): 골격 노드/체인(프리비즈 패스의 관절은 프록시),
@@ -326,3 +332,39 @@ e_i += -strength_i * e_i                    # 기준점(박자·슬롯) 복원
 - 한계: 중경·원경은 개별 간격을 판정하지 않는다(집계/밀도만).
   근경 이완은 위치만 밀어내며 궤적·충돌 판정은 없다.
   분포 기본값은 전부 가정이다.
+
+## 연출 장부 (directing ledger, 2026-12-18 구현)
+
+생성 모델은 클립마다 독립 샘플링이라 구도·연속성·색·타이밍이 컷마다
+흩어진다. 연출 장부는 그 선언을 모델 바깥에 두고 lint로 판정한다.
+판정 대상은 선언이지 렌더링 픽셀이 아니다. 모델이 지시를 따르는지는
+보장하지 않으며, 검출 후 재생성 루프가 상한이다.
+
+- 축선(180도): `axis A B` 선언 후 각 샷 카메라 위치(x-z 평면 프록시,
+  회전 미구현)가 축 한쪽에 머무는지 판정. 첫 샷이 기준 쪽을 정하고,
+  반대쪽으로 넘어가면 `axis` lint 실패. 의도적이면 `axis_cross=true`
+  (기준 쪽이 바뀜) 또는 축 위 중립 샷 `neutral=true`로 선언한다.
+- 콘티 장부: `shot` 목록의 시작/종료 상태가 같은 피사체에서 컷을
+  넘어 이어지는지(`continuity`), 인접 샷 스케일 변화가 1.3배
+  이상인지(`composition`, 30% 규칙 프록시), 화면 좌우가 축선 선언
+  없이 뒤집히는지 판정한다. 스케일 사다리(피사체 높이 비율 프록시:
+  extreme_wide 0.15 ~ extreme_close 1.60)는 가정값이다.
+- 팔레트 편차: `palette` 선언 비중과 `observed` 측정 비중의
+  총변동거리(0.5×|차이| 합)가 허용치(기본 0.15)를 넘으면 재생성
+  후보로 표시한다. 검출만 하며 색·정체성 완전 고정은 프레임
+  재생성 구조에서 불가능하다.
+- 타이밍: `timing` 선언을 프레임 스케줄로 환산한다(예비 ms→프레임,
+  타격 프레임, 회복, 임팩트 홀드, 케이던스 1s/2s/3s의 고유 fps).
+  후처리 프레임 솎기 계획은 `engine.retime_frames(n, cadence,
+  impact_frames, impact_hold)`가 낸다. 원화가 개인 타이밍의 창작
+  판단 자체는 대체하지 않는다.
+- 연출 의도 선언 강제·구도 어휘·콘티 템플릿은 엔진이 아니라
+  스킬 층의 몫이다. 엔진은 `purpose`/`emphasis` 필드를 기록·전달만
+  하고 좋은 연출을 대신 정하지 않는다.
+
+테스트 실측 (test_directing.py, 2026-12-18): 같은 쪽 카메라 통과,
+축선 횡단 실패+화면 좌우 반전 검출, 선언된 횡단·중립 샷 통과,
+상태 점프(dirty->clean) 검출, 스케일 비율 1.00 실패/3.67 통과,
+팔레트 편차 0.050 통과/0.600 재생성 후보, 3s 케이던스 고유 8fps·
+예비 160ms=4f·회복 120ms=3f, retime 12프레임 3s+임팩트 홀드
+[0,3,6,7,7,7,9]. check 의미 오류 10건 줄 번호 포함 검출.

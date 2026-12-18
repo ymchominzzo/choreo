@@ -9,11 +9,11 @@ import hashlib, math, random, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn","crowd":"warn"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error","divergence":"warn","crowd":"warn","axis":"error","palette":"warn","continuity":"error","composition":"warn"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn","crowd":"warn"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error","divergence":"warn","crowd":"warn","axis":"error","palette":"warn","continuity":"warn","composition":"warn"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn","crowd":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn","divergence":"warn","crowd":"warn","axis":"warn","palette":"warn","continuity":"warn","composition":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -62,6 +62,62 @@ EASINGS = {
     "ease_out_back": lambda u: 1 + 2.7 * (u - 1) ** 3 + 1.7 * (u - 1) ** 2,
 }
 CAMERA_MOVES = {"static","orbit","low_orbit","dolly","track"}
+
+# --- Directing ledger (2026-12-18): axis / shot ledger / palette / timing ---
+# Generation models sample each clip independently, so composition,
+# continuity, color identity and exaggerated timing must live in a ledger
+# outside the model. These declarations are that ledger; lint judges the
+# ledger, never the rendered pixels. All constants are assumptions:
+#   shot scale = subject height fraction of frame (proxy ladder),
+#   adjacent same-subject shots need >= 1.3x scale change (30% rule proxy),
+#   palette deviation = total-variation distance of color shares,
+#   default palette tolerance 0.15, axis neutral band 0.05 m cross product.
+SHOT_SCALES = {"extreme_wide":0.15,"wide":0.30,"medium_wide":0.45,
+               "medium":0.60,"medium_close":0.80,"close":1.10,
+               "extreme_close":1.60}
+SHOT_SCALE_MIN_RATIO = 1.3
+PALETTE_DEFAULT_TOLERANCE = 0.15
+AXIS_NEUTRAL_EPS = 0.05
+TIMING_CADENCES = {1,2,3}  # 1s=24fps, 2s=12fps, 3s=8fps at 24fps base
+
+def retime_frames(n_frames, cadence=3, impact_frames=(), impact_hold=0):
+    """Frame-thinning plan for exaggerated animation timing: keep every
+    cadence-th source frame (2s/3s holds), always keep impact frames and
+    repeat each impact frame impact_hold extra times (impact freeze).
+    Returns list of source frame indices to output, in order. This is a
+    post-process plan only; it does not render or guarantee the source
+    clip contains the intended poses."""
+    if cadence not in TIMING_CADENCES:
+        raise ValueError(f"cadence must be one of {sorted(TIMING_CADENCES)}, got {cadence}")
+    if n_frames < 0 or impact_hold < 0:
+        raise ValueError("n_frames and impact_hold must be >= 0")
+    impacts = {int(i) for i in impact_frames if 0 <= int(i) < n_frames}
+    out = []
+    for i in range(n_frames):
+        if i % cadence == 0 or i in impacts:
+            out.append(i)
+            if i in impacts:
+                out.extend([i] * int(impact_hold))
+    return out
+
+def _color_shares(spec):
+    """'red:0.5|black:0.3' -> normalized {color: share}. Raises ValueError."""
+    out = {}
+    for part in str(spec).split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"color share needs name:share, got {part!r}")
+        name, val = part.rsplit(":", 1)
+        v = float(val)
+        if v < 0:
+            raise ValueError(f"color share must be >= 0, got {part!r}")
+        out[name.strip()] = out.get(name.strip(), 0.0) + v
+    total = sum(out.values())
+    if not out or total <= 0:
+        raise ValueError("color shares must sum to > 0")
+    return {k: v / total for k, v in out.items()}
 
 def resolve_style(spec=None):
     """spec: None | pack name | dict(preset=.., lens=.., physics=..,
@@ -494,6 +550,11 @@ class Scene:
         self.battles=[]  # clash/volley/cannon dicts
         self.sync=None  # dict(preset,strength,coupling,jitter,tolerance,beats,seed,line,text)
         self.crowds={}  # name -> crowd declaration dict (LOD tiers + variant distributions)
+        self.axis=None      # dict(a,b,side,line,text) 180-degree axis declaration
+        self.shots=[]       # shot ledger dicts, declaration order
+        self.palettes={}    # entity -> dict(colors,tolerance,line,text)
+        self.observed=[]    # observed palette dicts (entity,shot,colors)
+        self.timings=[]     # timing declaration dicts
 
 # Duel vocabulary sets. Close strikes (krav-maga / gladiator brawling while
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
@@ -673,6 +734,63 @@ def parse(dsl):
             a,b=names[0] if names else (str(p.get("a","")),str(p.get("b","")))
             sc.battles.append(dict(action=m.group(1),a=a,b=b,
                 dur=float(p.get("dur",5.0)),weapon=str(p.get("weapon","")),
+                line=lineno,text=line))
+            continue
+        m=re.match(r"axis\s+(\w+)\s+(\w+)(?:\s+(.*))?$",line)
+        if m:
+            p={}
+            for k,v in re.findall(r"(\w+)\s*=\s*([^\s,]+)",m.group(3) or ""):
+                try: p[k]=float(v)
+                except ValueError: p[k]=v
+            sc.axis=dict(a=m.group(1),b=m.group(2),side=p.get("side"),
+                         line=lineno,text=line)
+            continue
+        m=re.match(r"shot\s+(\w+)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2))
+            sc.shots.append(dict(
+                id=m.group(1),scale=str(p.get("scale","medium")),
+                cam=(float(p["cam_x"]),float(p.get("cam_y",2.0)),float(p["cam_z"]))
+                    if "cam_x" in p and "cam_z" in p else None,
+                subject=str(p["subject"]) if "subject" in p else None,
+                screen_side=str(p["screen_side"]) if "screen_side" in p else None,
+                start=str(p["start"]) if "start" in p else None,
+                end=str(p["end"]) if "end" in p else None,
+                purpose=str(p["purpose"]) if "purpose" in p else None,
+                emphasis=str(p["emphasis"]) if "emphasis" in p else None,
+                dur=float(p["dur"]) if "dur" in p else None,
+                axis_cross=str(p.get("axis_cross","false")).lower()=="true",
+                neutral=str(p.get("neutral","false")).lower()=="true",
+                line=lineno,text=line))
+            continue
+        m=re.match(r"palette\s+(\w+)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2)); name=m.group(1)
+            if name in sc.palettes:
+                sc.parse_errors.append(dict(line=lineno,text=line,
+                    reason=f"duplicate palette {name}"))
+            sc.palettes[name]=dict(colors=str(p.get("colors","")),
+                tolerance=float(p.get("tolerance",PALETTE_DEFAULT_TOLERANCE)),
+                line=lineno,text=line)
+            continue
+        m=re.match(r"observed\s+(\w+)\((.*)\)$",line)
+        if m:
+            p=_params(m.group(2))
+            sc.observed.append(dict(entity=m.group(1),
+                shot=str(p["shot"]) if "shot" in p else None,
+                colors=str(p.get("colors","")),line=lineno,text=line))
+            continue
+        m=re.match(r"timing\s*\((.*)\)$",line)
+        if m:
+            p=_params(m.group(1))
+            cad=str(p.get("cadence","3s")).rstrip("s")
+            sc.timings.append(dict(
+                shot=str(p["shot"]) if "shot" in p else None,
+                cadence=int(float(cad)),fps=float(p.get("fps",24)),
+                anticipation_ms=float(p.get("anticipation_ms",0)),
+                strike_frames=float(p.get("strike_frames",0)),
+                recovery_ms=float(p.get("recovery_ms",0)),
+                impact_hold_frames=int(p.get("impact_hold_frames",0)),
                 line=lineno,text=line))
             continue
         m=re.match(r"(actor|prop)\s+(\w+)\s*=\s*(\w+)\((.*)\)",line)
@@ -909,6 +1027,50 @@ def check(dsl):
         _sync_range(sq["line"],sq["text"],"sync_strength",sq.get("sync_strength"),0,1)
         _sync_range(sq["line"],sq["text"],"tolerance",sq.get("tolerance"),0,None,True)
         _sync_range(sq["line"],sq["text"],"jitter",sq.get("jitter"),0,None)
+    if sc.axis:
+        for n in (sc.axis["a"],sc.axis["b"]):
+            if n not in sc.entities:
+                err(sc.axis["line"],sc.axis["text"],f"axis unknown entity {n}")
+        if sc.axis["a"]==sc.axis["b"]:
+            err(sc.axis["line"],sc.axis["text"],"axis entities must differ")
+        if sc.axis["side"] is not None and str(sc.axis["side"]) not in ("left","right","-1","1","-1.0","1.0"):
+            err(sc.axis["line"],sc.axis["text"],
+                f"axis side must be left|right|-1|1, got {sc.axis['side']}")
+    shot_ids=set()
+    for sh in sc.shots:
+        if sh["id"] in shot_ids:
+            err(sh["line"],sh["text"],f"duplicate shot {sh['id']}")
+        shot_ids.add(sh["id"])
+        if sh["scale"] not in SHOT_SCALES:
+            err(sh["line"],sh["text"],f"unknown shot scale {sh['scale']}; known={sorted(SHOT_SCALES)}")
+        if sh["subject"] is not None and sh["subject"] not in sc.entities:
+            err(sh["line"],sh["text"],f"shot unknown subject {sh['subject']}")
+        if sh["screen_side"] is not None and sh["screen_side"] not in ("left","right","center"):
+            err(sh["line"],sh["text"],f"screen_side must be left|right|center, got {sh['screen_side']}")
+        if sh["dur"] is not None and sh["dur"]<=0:
+            err(sh["line"],sh["text"],"shot dur must be > 0")
+    for name,pal in sc.palettes.items():
+        if name not in sc.entities:
+            err(pal["line"],pal["text"],f"palette unknown entity {name}")
+        if pal["tolerance"]<0 or pal["tolerance"]>1:
+            err(pal["line"],pal["text"],"palette tolerance must be 0..1")
+        try: _color_shares(pal["colors"])
+        except ValueError as ex: err(pal["line"],pal["text"],f"palette colors: {ex}")
+    for ob in sc.observed:
+        if ob["entity"] not in sc.palettes:
+            err(ob["line"],ob["text"],f"observed {ob['entity']} has no declared palette")
+        if ob["shot"] is not None and ob["shot"] not in shot_ids:
+            err(ob["line"],ob["text"],f"observed unknown shot {ob['shot']}")
+        try: _color_shares(ob["colors"])
+        except ValueError as ex: err(ob["line"],ob["text"],f"observed colors: {ex}")
+    for tm in sc.timings:
+        if tm["cadence"] not in TIMING_CADENCES:
+            err(tm["line"],tm["text"],f"timing cadence must be 1s|2s|3s, got {tm['cadence']}s")
+        if tm["fps"]<=0: err(tm["line"],tm["text"],"timing fps must be > 0")
+        if tm["shot"] is not None and tm["shot"] not in shot_ids:
+            err(tm["line"],tm["text"],f"timing unknown shot {tm['shot']}")
+        if min(tm["anticipation_ms"],tm["strike_frames"],tm["recovery_ms"],tm["impact_hold_frames"])<0:
+            err(tm["line"],tm["text"],"timing values must be >= 0")
     if not sc.entities and not sc.squads and not sc.crowds:
         warnings.append(dict(line=None,text="",reason="no entities declared"))
     return dict(ok=not errors,errors=errors,warnings=warnings,
@@ -936,7 +1098,12 @@ def check(dsl):
                                               "mid_cap","width","depth","clusters",
                                               "cluster_spread","height_mean","height_sd",
                                               "speed_mean","speed_sd","flow_deg",
-                                              "colors","props"]))
+                                              "colors","props"],
+                                directing=dict(
+                                    shot_scales=sorted(SHOT_SCALES),
+                                    cadences=[f"{c}s" for c in sorted(TIMING_CADENCES)],
+                                    declarations=["axis","shot","palette",
+                                                  "observed","timing"])))
 
 def _chain_to(sc, root, target):
     """attach path root->...->target following parent->child edges."""
@@ -1671,6 +1838,114 @@ def _evaluate_sync(sc,result,add,events):
         f"rms={rms:.3f}m max={max(mags):.3f}m peak={peak_m:.3f}m@{peak_beat} "
         f"peak_ratio={peak_ratio:.3f} first_exceed_beat={first_exceed} over_beats={over_beats}/{beats}")
 
+def _evaluate_directing(sc,result,add,events):
+    """Directing ledger lint: 180-degree axis, shot continuity/scale,
+    palette deviation, exaggerated-timing schedule. Judges declarations
+    only; whether a generation model follows them is outside the engine."""
+    if not (sc.axis or sc.shots or sc.palettes or sc.timings):
+        return
+    info=dict(axis=None,shots=[],palettes=[],timings=[])
+    # --- axis: camera side sign in x-z plane (position proxy, no rotation) ---
+    axis_side=None
+    if sc.axis and sc.axis["a"] in sc.entities and sc.axis["b"] in sc.entities:
+        ax,_,az=sc.entities[sc.axis["a"]]["pos"]
+        bx,_,bz=sc.entities[sc.axis["b"]]["pos"]
+        dx,dz=bx-ax,bz-az
+        declared=sc.axis["side"]
+        if declared is not None:
+            axis_side=-1 if str(declared) in ("left","-1","-1.0") else 1
+        info["axis"]=dict(a=sc.axis["a"],b=sc.axis["b"],declared_side=axis_side)
+        def side_of(cam):
+            cross=dx*(cam[2]-az)-dz*(cam[0]-ax)
+            if abs(cross)<=AXIS_NEUTRAL_EPS: return 0
+            return 1 if cross>0 else -1
+    else:
+        side_of=lambda cam: None
+    prev=None
+    for sh in sc.shots:
+        entry=dict(id=sh["id"],scale=sh["scale"],subject=sh["subject"],
+                   purpose=sh["purpose"],emphasis=sh["emphasis"],
+                   start=sh["start"],end=sh["end"],dur=sh["dur"])
+        if sh["cam"] is not None and sc.axis:
+            side=side_of(sh["cam"])
+            entry["camera_side"]=side
+            if side==0 or sh["neutral"]:
+                add("axis",True,f"shot {sh['id']} neutral/on-axis camera")
+            elif axis_side is None:
+                axis_side=side
+                add("axis",True,f"shot {sh['id']} establishes axis side={side}")
+            elif side!=axis_side and not sh["axis_cross"]:
+                add("axis",False,
+                    f"shot {sh['id']} camera crosses 180-degree axis "
+                    f"(side {side} != established {axis_side}); "
+                    f"declare axis_cross=true or neutral=true if intentional")
+            else:
+                if sh["axis_cross"]: axis_side=side
+                add("axis",True,f"shot {sh['id']} camera side={side} ok")
+        if prev is not None:
+            # continuity: same subject state must carry across the cut
+            if (sh["subject"] and sh["subject"]==prev["subject"]
+                    and prev["end"] is not None and sh["start"] is not None):
+                ok=prev["end"]==sh["start"]
+                add("continuity",ok,
+                    f"shot {prev['id']}->{sh['id']} subject {sh['subject']} "
+                    f"state {prev['end']}->{sh['start']}"
+                    +("" if ok else " MISMATCH: state jump across cut"))
+            # composition: adjacent same-subject scale change >= 1.3x proxy
+            if sh["subject"] and sh["subject"]==prev["subject"]:
+                r=SHOT_SCALES[sh["scale"]]/SHOT_SCALES[prev["scale"]]
+                ratio=max(r,1/r)
+                entry["scale_ratio_vs_prev"]=round(ratio,3)
+                add("composition",ratio>=SHOT_SCALE_MIN_RATIO,
+                    f"shot {prev['id']}->{sh['id']} scale {prev['scale']}->{sh['scale']} "
+                    f"ratio={ratio:.2f} min={SHOT_SCALE_MIN_RATIO}")
+            # screen side flip without axis cross = composition jump
+            if (sh["screen_side"] and prev["screen_side"]
+                    and sh["screen_side"]!="center" and prev["screen_side"]!="center"
+                    and sh["screen_side"]!=prev["screen_side"]
+                    and not sh["axis_cross"]):
+                add("composition",False,
+                    f"shot {prev['id']}->{sh['id']} screen_side flips "
+                    f"{prev['screen_side']}->{sh['screen_side']} without axis_cross")
+        info["shots"].append(entry)
+        prev=sh
+    # --- palette deviation (detection only; cannot fix identity drift) ---
+    for ob in sc.observed:
+        pal=sc.palettes.get(ob["entity"])
+        if not pal: continue
+        try:
+            declared=_color_shares(pal["colors"]); seen=_color_shares(ob["colors"])
+        except ValueError:
+            continue
+        keys=set(declared)|set(seen)
+        dev=0.5*sum(abs(declared.get(k,0)-seen.get(k,0)) for k in keys)
+        ok=dev<=pal["tolerance"]
+        info["palettes"].append(dict(entity=ob["entity"],shot=ob["shot"],
+            deviation=round(dev,4),tolerance=pal["tolerance"],ok=ok,
+            regenerate=not ok))
+        add("palette",ok,
+            f"palette {ob['entity']} shot={ob['shot']} deviation={dev:.3f} "
+            f"tolerance={pal['tolerance']}"
+            +("" if ok else " REGENERATE candidate: color drift"))
+    # --- timing schedule (anticipation / strike / recovery / impact hold) ---
+    for tm in sc.timings:
+        fps=tm["fps"]
+        sched=dict(shot=tm["shot"],cadence=f"{tm['cadence']}s",fps=fps,
+            unique_fps=round(fps/tm["cadence"],2),
+            anticipation_frames=round(tm["anticipation_ms"]*fps/1000),
+            strike_frames=tm["strike_frames"],
+            recovery_frames=round(tm["recovery_ms"]*fps/1000),
+            impact_hold_frames=tm["impact_hold_frames"])
+        info["timings"].append(sched)
+        add("timing",True,
+            f"timing shot={tm['shot']} cadence={tm['cadence']}s "
+            f"unique_fps={sched['unique_fps']} anticipation={sched['anticipation_frames']}f "
+            f"strike={tm['strike_frames']}f recovery={sched['recovery_frames']}f "
+            f"impact_hold={tm['impact_hold_frames']}f")
+    result["directing"]=info
+    events.append(dict(t=0.0,type="directing",shots=len(sc.shots),
+                       palettes=len(info["palettes"]),timings=len(info["timings"])))
+
 def evaluate(sc):
     style=resolve_style(sc.style)  # raises on unknown pack/easing/camera
     # explicit physics declaration wins over the style pack's physics dial
@@ -1696,6 +1971,7 @@ def evaluate(sc):
     _evaluate_battle(sc,result,add,events)
     _evaluate_crowd(sc,result,add,events)
     _evaluate_sync(sc,result,add,events)
+    _evaluate_directing(sc,result,add,events)
     for name,ent in sc.entities.items():
         if ent["locomotion"]=="fixed" and name in sc.moves:
             add("machine",False,f"{name} fixed-locomotion machine cannot move")
