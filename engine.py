@@ -9,11 +9,11 @@ import math, re
 PRESETS = {
     # restitution, shake_threshold(m/s), exaggerate_mult, gravity, lint severity map
     "realistic": dict(e=0.2, threshold=0.5, mult=1.0, g=9.81,
-                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error"}),
+                      severity={"momentum":"error","causality":"error","ground":"error","threshold":"error","interference":"error","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"error","crossing":"error","battle":"error","ranged":"error","entanglement":"error"}),
     "cinematic": dict(e=0.35, threshold=0.35, mult=1.5, g=9.81,
-                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn"}),
+                      severity={"momentum":"warn","causality":"error","ground":"error","threshold":"warn","interference":"warn","penetration":"error","contact":"warn","timing":"error","machine":"error","formation":"error","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"error"}),
     "cartoon":   dict(e=0.6, threshold=0.15, mult=3.0, g=7.0,
-                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn"}),
+                      severity={"momentum":"warn","causality":"warn","ground":"warn","threshold":"warn","interference":"warn","penetration":"warn","contact":"warn","timing":"warn","machine":"warn","formation":"warn","spacing":"warn","crossing":"warn","battle":"warn","ranged":"warn","entanglement":"warn"}),
 }
 # --- Morphology presets (concept: preset = skeleton/constraint bundle) ---
 # machine = rigid body + joint chain hybrid. Variants fix a default
@@ -412,7 +412,17 @@ class Scene:
 # holding a sword) carry their own short reach defaults; see CLOSE_REACH.
 STRIKE_VERBS={"strike","thrust","draw_cut","cut_down","riposte",
               "punch","elbow","knee","pommel","shield_bash","grapple","net_cast",
-              "spear","axe","bow","cannon"}
+              "spear","axe","bow","cannon","dual_strike"}
+# Multi-entanglement (2026-12-18): strikes/parries carry hand=left|right
+# (default right). dual_strike expands to two simultaneous strikes, one
+# per hand. at(t) prefix pins an action to absolute time so several
+# trajectories share one time axis instead of sequential 1v1 pairs.
+# switch_target(from=,to=) is an explicit target-switch event; a strike
+# whose target_actor differs from the actor's previous strike also
+# emits one automatically.
+HANDS={"left","right"}
+PARRY_RECOVERY_S=0.18  # assumption: same hand cannot block again sooner
+STRIKE_RECOVERY_S=0.15  # assumption: same hand cannot strike again sooner
 # Battle weapons (assumptions, not measurements): reach m, dur s.
 # bow/cannon are projectile verbs: range cap + parabolic flight, see
 # _evaluate_battle / duel ranged branch. Cannon fragments conserve
@@ -600,6 +610,9 @@ def parse(dsl):
                      (float(w.group(1)),float(w.group(2))) if w else (0.3,1.2),
                      p.get("speed",15.0)); continue
         if "|" in line and not line.startswith("over("):
+            at_t=None
+            m=re.match(r"at\(([-\d.]+)\)\s+(.*)",line)
+            if m: at_t,line=float(m.group(1)),m.group(2)
             parts=[x.strip() for x in line.split("|")]
             actor=parts[0]
             ok=True; _before=len(sc.duel)
@@ -612,11 +625,13 @@ def parse(dsl):
                                     "horizontal" if verb=="draw_cut" else
                                     "close" if verb in CLOSE_REACH else
                                     "net" if verb=="net_cast" else "vertical")
-                    sc.duel.append(dict(kind="strike",actor=actor,verb=verb,**args))
+                    sc.duel.append(dict(kind="strike",actor=actor,verb=verb,at=at_t,**args))
                 elif verb in PARRY_VERBS:
-                    sc.duel.append(dict(kind="parry",actor=actor,verb=verb,**args))
+                    sc.duel.append(dict(kind="parry",actor=actor,verb=verb,at=at_t,**args))
+                elif verb=="switch_target":
+                    sc.duel.append(dict(kind="switch",actor=actor,verb=verb,at=at_t,**args))
                 elif verb in POSE_VERBS:
-                    sc.duel.append(dict(kind="pose",actor=actor,verb=verb,**args))
+                    sc.duel.append(dict(kind="pose",actor=actor,verb=verb,at=at_t,**args))
                 else:
                     ok=False; break
             if ok and actor in sc.entities: continue
@@ -736,6 +751,7 @@ def check(dsl):
                                 contact=sorted(CONTACT_PARAM),
                                 formation=sorted(FORMATION_KINDS),
                                 formation_paths=sorted(FORMATION_PATHS),weapons=sorted(WEAPONS),
+                                hands=sorted(HANDS),switch_verbs=["switch_target"],
                                 battle_actions=["clash","volley","bombard"]))
 
 def _chain_to(sc, root, target):
@@ -757,17 +773,43 @@ def _chain_to(sc, root, target):
 CONTACT_PARAM={"forte":0.25,"mid_blade":0.5,"mid":0.5,"tip":0.95,
                "shield":0.35,"forearm":0.45,"wrist":0.35,"hand":0.30}
 def _evaluate_duel(sc,result,add,events):
-    t=0.0; pending=None  # strike awaiting parry resolution
+    """Strike/parry judging on one shared time axis.
+
+    Legacy sequential DSL (no at()) keeps the old cursor semantics:
+    pose advances time, strike starts at cursor, next parry resolves it.
+    at(t) pins strike/parry/switch to absolute time, so N trajectories
+    overlap and are judged together (multi-entanglement):
+      - pending strikes are a list; a parry resolves the earliest
+        pending strike aimed at the parrier (against= picks attacker).
+      - hand=left|right per strike/parry; dual_strike = both hands at
+        once. Same hand overlapping itself = entanglement failure.
+      - chain block: same defender hand blocking again within
+        PARRY_RECOVERY_S of the previous contact fails (penetration);
+        the other hand may block simultaneously (dual-wield defense).
+      - trajectory crossing: overlapping strike segments (x-z plane)
+        are reported in result["entanglement"]; crossing alone is not
+        a failure, unresolved simultaneous overload is.
+      - target switch: explicit switch_target(from=,to=) or a strike
+        whose target_actor changes from the actor's previous strike.
+    All constants are assumptions, not measurements."""
+    t=0.0; pending=[]  # strikes awaiting parry resolution
+    hand_busy={}       # (actor,hand) -> parry busy-until (chain block)
+    strike_busy={}     # (actor,hand) -> strike busy-until (own overlap)
+    last_target={}     # actor -> last explicit target_actor
+    trajectories=[]    # dicts for crossing analysis
+    def defender_of(strike):
+        dfn=strike.get("target_actor")
+        if dfn in sc.entities: return dfn
+        others=[n for n,e in sc.entities.items()
+                if n!=strike["actor"] and e["kind"]=="actor"]
+        return others[0] if others else None
     def resolve(strike,parry):
-        atk,dfn=strike["actor"],strike.get("target_actor")
-        if dfn not in sc.entities:
-            # target= names a body part; defender = other actor
-            others=[n for n,e in sc.entities.items() if n!=atk and e["kind"]=="actor"]
-            dfn=others[0] if others else None
+        atk,dfn=strike["actor"],defender_of(strike)
         if dfn is None:
             add("timing",False,f"{atk} strike has no defender"); return
-        xa=sc.entities[atk]["pos"][0]; xd=sc.entities[dfn]["pos"][0]
-        gap=abs(xd-xa)
+        xa,za=sc.entities[atk]["pos"][0],sc.entities[atk]["pos"][2]
+        xd,zd=sc.entities[dfn]["pos"][0],sc.entities[dfn]["pos"][2]
+        gap=math.hypot(xd-xa,zd-za)
         if "reach" in strike: reach=float(strike["reach"])
         elif strike["verb"] in WEAPONS: reach=WEAPONS[strike["verb"]]["reach"]
         elif strike["verb"] in CLOSE_REACH: reach=CLOSE_REACH[strike["verb"]]
@@ -778,8 +820,12 @@ def _evaluate_duel(sc,result,add,events):
         if str(strike.get("lunge","")).lower()=="true": reach+=0.5
         reach+=float(strike.get("step",0.0))  # closing step distance (m)
         t_hit=strike["t0"]+dur
+        trajectories.append(dict(actor=atk,defender=dfn,hand=strike["hand"],
+            t0=round(strike["t0"],3),t_hit=round(t_hit,3),
+            seg=[[round(xa,3),round(za,3)],[round(xd,3),round(zd,3)]]))
         overshoot=reach+0.25-gap  # tip past defender body surface
-        ev=dict(t=round(t_hit,3),type="strike",actor=atk,defender=dfn,
+        ev=dict(t=round(t_hit,3),t0=round(strike["t0"],3),type="strike",
+                actor=atk,defender=dfn,hand=strike["hand"],
                 verb=strike["verb"],target=strike.get("target"),arc=strike.get("arc"),
                 gap_m=round(gap,3),reach_m=round(reach,3),overshoot_m=round(overshoot,3))
         if overshoot<=0:
@@ -792,6 +838,14 @@ def _evaluate_duel(sc,result,add,events):
             add("penetration",False,f"{atk}->{dfn} unblocked penetration={ev['penetration_m']:.3f}m")
             return
         delay=float(parry.get("delay",0.0))
+        if parry.get("at") is not None:
+            delay=float(parry["at"])-strike["t0"]
+        phand=str(parry.get("hand","right"))
+        contact_t=strike["t0"]+delay
+        busy_until=hand_busy.get((dfn,phand),-1e9)
+        chain_gap=contact_t-busy_until if busy_until>-1e8 else None
+        chain_fail=chain_gap is not None and chain_gap<0
+        hand_busy[(dfn,phand)]=max(busy_until,contact_t+PARRY_RECOVERY_S)
         c=parry.get("contact","mid_blade")
         param=CONTACT_PARAM.get(str(c), None)
         if param is None:
@@ -800,31 +854,115 @@ def _evaluate_duel(sc,result,add,events):
         late=delay>dur
         # deflection capacity falls off toward the tip (lever assumption)
         capacity=1.0-param
-        pen=0.0 if (not late and capacity>=0.3) else round(min(overshoot,0.5)*(0.6 if late else 0.3),3)
+        pen=0.0 if (not late and not chain_fail and capacity>=0.3) \
+            else round(min(overshoot,0.5)*(0.6 if (late or chain_fail) else 0.3),3)
         disarmed = parry.get("verb")=="disarm" and not late and pen==0
         ev.update(outcome="disarmed" if disarmed else "parried" if pen==0 else "parry_failed",
-                  contact_param=param,parry_delay_s=delay,penetration_m=pen)
+                  contact_param=param,parry_delay_s=round(delay,3),parry_hand=phand,
+                  penetration_m=pen)
+        if chain_gap is not None:
+            ev["chain_gap_s"]=round(chain_gap+PARRY_RECOVERY_S,3)
         events.append(ev)
         add("contact",0.2<=param<=0.8,f"{dfn} parry contact_param={param}")
         add("timing",not late,f"{dfn} parry delay={delay:.2f}s strike_dur={dur:.2f}s")
+        if chain_gap is not None:
+            add("entanglement",not chain_fail,
+                f"{dfn} {phand} chain block gap={chain_gap+PARRY_RECOVERY_S:.3f}s "
+                f"recovery={PARRY_RECOVERY_S}s")
         add("penetration",pen==0,f"{atk}->{dfn} penetration={pen:.3f}m")
+    def start_strike(act,t0):
+        hands=["left","right"] if act["verb"]=="dual_strike" \
+            else [str(act.get("hand","right"))]
+        dur=float(act.get("dur",WEAPONS.get(act["verb"],{}).get("dur",0.35)))
+        for hand in hands:
+            if hand not in HANDS:
+                add("entanglement",False,f"{act['actor']} unknown hand {hand}")
+                hand="right"
+            busy_until=strike_busy.get((act["actor"],hand),-1e9)
+            if t0<busy_until-1e-9:
+                add("entanglement",False,
+                    f"{act['actor']} {hand} strike at {t0:.3f}s overlaps own "
+                    f"busy hand until {busy_until:.3f}s")
+            strike_busy[(act["actor"],hand)]=max(busy_until,t0+dur+STRIKE_RECOVERY_S)
+            s=dict(act); s["t0"]=t0; s["hand"]=hand
+            if s["verb"]=="dual_strike": s["verb"]="strike"
+            pending.append(s)
+        tgt=act.get("target_actor")
+        if tgt in sc.entities:
+            prev=last_target.get(act["actor"])
+            if prev and prev!=tgt:
+                events.append(dict(t=round(t0,3),type="target_switch",
+                                   actor=act["actor"],**{"from":prev,"to":tgt},
+                                   implicit=True))
+            last_target[act["actor"]]=tgt
+        return dur
     for act in sc.duel:
         if act["kind"]=="pose":
-            events.append(dict(t=round(t,3),type="pose",actor=act["actor"],verb=act["verb"]))
-            t+=float(act.get("dur",0.1))
+            pt=float(act["at"]) if act.get("at") is not None else t
+            events.append(dict(t=round(pt,3),type="pose",actor=act["actor"],verb=act["verb"]))
+            if act.get("at") is None: t+=float(act.get("dur",0.1))
+        elif act["kind"]=="switch":
+            st=float(act["at"]) if act.get("at") is not None else t
+            frm,to=str(act.get("from","")),str(act.get("to",""))
+            ok=frm in sc.entities and to in sc.entities and frm!=to
+            events.append(dict(t=round(st,3),type="target_switch",
+                               actor=act["actor"],**{"from":frm,"to":to},
+                               implicit=False))
+            add("entanglement",ok,
+                f"{act['actor']} switch_target {frm}->{to}"
+                +("" if ok else " invalid entity"))
+            if ok: last_target[act["actor"]]=to
         elif act["kind"]=="strike":
-            if pending: resolve(pending,None)
-            act=dict(act); act["t0"]=t; pending=act
-            t+=float(act.get("dur",0.35))+0.15  # recovery gap (assumption)
-        elif act["kind"]=="parry":
-            if pending and pending["actor"]!=act["actor"]:
-                resolve(pending,act); pending=None
+            if act.get("at") is not None:
+                start_strike(act,float(act["at"]))
             else:
-                events.append(dict(t=round(t,3),type="parry_idle",actor=act["actor"]))
-    if pending: resolve(pending,None)
+                # legacy: a new sequential strike closes earlier pending
+                # ones only when they cannot still be parried in order;
+                # with multiple actors pending, keep them for parries
+                # aimed at their defender, resolve the rest at the end.
+                if len(pending)==1 and defender_of(pending[0])!=act["actor"] \
+                        and pending[0]["actor"]!=act["actor"]:
+                    resolve(pending.pop(0),None)
+                elif pending and all(p["actor"]==act["actor"] for p in pending):
+                    while pending: resolve(pending.pop(0),None)
+                dur=start_strike(act,t)
+                t+=dur+STRIKE_RECOVERY_S
+        elif act["kind"]=="parry":
+            against=str(act.get("against",""))
+            cands=[p for p in pending if p["actor"]!=act["actor"]
+                   and defender_of(p)==act["actor"]
+                   and (not against or p["actor"]==against)]
+            if cands:
+                strike=min(cands,key=lambda p:p["t0"]+float(p.get("dur",0.35)))
+                pending.remove(strike)
+                resolve(strike,act)
+            else:
+                pt=float(act["at"]) if act.get("at") is not None else t
+                events.append(dict(t=round(pt,3),type="parry_idle",actor=act["actor"]))
+    while pending: resolve(pending.pop(0),None)
+    # trajectory crossing analysis on the shared time axis
+    crossings=[]; simultaneous=0
+    for i,a in enumerate(trajectories):
+        for b in trajectories[i+1:]:
+            overlap=min(a["t_hit"],b["t_hit"])-max(a["t0"],b["t0"])
+            if overlap<=0: continue
+            simultaneous+=1
+            if (a["actor"],a["defender"])==(b["actor"],b["defender"]):
+                continue  # dual-wield pair shares a segment by construction
+            if _segments_cross(a["seg"][0],a["seg"][1],b["seg"][0],b["seg"][1]):
+                crossings.append(dict(
+                    a=f"{a['actor']}({a['hand']})->{a['defender']}",
+                    b=f"{b['actor']}({b['hand']})->{b['defender']}",
+                    overlap_s=round(overlap,3),
+                    hit_gap_s=round(abs(a["t_hit"]-b["t_hit"]),3)))
+    result["entanglement"]=dict(trajectories=trajectories,
+        simultaneous_pairs=simultaneous,crossings=crossings,
+        parry_recovery_s=PARRY_RECOVERY_S)
+    if trajectories:
+        add("entanglement",True,
+            f"trajectories={len(trajectories)} simultaneous_pairs={simultaneous} "
+            f"crossings={len(crossings)}")
     result["duel_actions"]=len(sc.duel)
-
-
 def _evaluate_formation(sc,result,add,events):
     """Formation placement + transitions/center swaps. Mutates
     result["positions"] (and entity pos for the initial placement, so a

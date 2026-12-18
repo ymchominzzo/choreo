@@ -14,6 +14,7 @@ PYTHONPATH=./vendor python3 test_lens.py     # 렌즈 출력 층 테스트
 PYTHONPATH=./vendor python3 test_machine_style.py  # 기계/스타일/프리비즈/check 테스트
 python3 test_duel.py       # 검격 어휘 테스트 (vendor 불필요)
 python3 test_formation.py  # 대형(formation) 문법 테스트 (vendor 불필요)
+python3 test_multi.py      # 다중 얽힘(쌍검/1대2/3인전) 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -52,6 +53,10 @@ on collide(A, B) ->
 이름 | thrust/riposte(target=부위, lunge=true, blade=N, dur=N)
 이름 | draw_cut/cut_down(target=부위, blade=N, dur=N, step=N)
 이름 | parry/versetzen(contact=forte|mid_blade|tip|0..1, delay=N)
+at(t) 이름 | strike(target_actor=이름, hand=left|right, ...)  # 절대 시각, 동시 궤적
+이름 | dual_strike(target_actor=이름, blade=N, dur=N)  # 양손 동시 공격
+이름 | parry(contact=..., hand=left|right, against=이름)  # 양손 방어/연쇄 블록
+이름 | switch_target(from=이름, to=이름)  # 표적 전환
 이름 | punch/elbow/knee/pommel/shield_bash/grapple(target=부위, step=N, dur=N)  # 근접 박투, 자체 리치 기본값
 이름 | net_cast(target=부위, dur=N)  # 그물 투척, 리치 2.2m 가정
 이름 | deflect/shield_block/disarm(contact=shield|forearm|wrist|hand, delay=N)
@@ -213,3 +218,23 @@ members 불일치 check 오류. 기존 테스트 4종 출력 기준선과 동일
 PolyForm Noncommercial License 1.0.0. Noncommercial use only.
 Commercial use is permitted only with prior written permission from the copyright holder.
 상업 이용은 저작권자 서면 허가 시에만 가능하다. See [LICENSE](LICENSE).
+
+## 다중 얽힘 판정 (2026-12-18 구현)
+
+모든 무기 궤적을 같은 시간축에 놓고 판정한다. `at(t)` 절대 시각이
+없으면 기존 순차 1대1 의미 그대로다.
+
+- 쌍검: `dual_strike` 양손 동시 궤적, `parry(hand=left|right)` 양손 방어.
+  같은 손 궤적 겹침은 entanglement lint 실패.
+- 1대2 연쇄 블록: 같은 손 접촉 간격이 회복 시간 0.18s(가정)보다
+  짧으면 chain block 실패+관통. 다른 손이면 동시 방어 가능.
+- 표적 전환: `switch_target(from=,to=)` 명시 선언, 또는 strike의
+  target_actor 변경 시 자동 이벤트.
+- 궤적 교차: 겹치는 시간 구간의 궤적 구간(x-z 평면) 교차를
+  결과 `entanglement.crossings`에 보고. 교차 자체는 실패 아님.
+
+테스트 실측 (test_multi.py, 2026-12-18): 쌍검 동시 공격 vs 한 칼
+방어 = 한쪽 parried 관통 0m, 다른 쪽 hit_unblocked 관통 0.200m.
+양손 방어면 둘 다 parried. 1대2 연쇄 블록 접촉 간격 0.45s 통과,
+0.08s 실패(관통 0.300m), 같은 간격 다른 손이면 통과.
+3인전 표적 전환+교차 궤적 2쌍 통과.
