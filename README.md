@@ -144,7 +144,7 @@ gait/walk/slither, 카메라 경로·회전(위치·초점만), 옷 볼륨, deta
 - 2D 근사, 단일 충돌, 골격 없음(개체 점 질량). 연출용 근사이며 정밀 물리 아님
 - 전파 계수·임계값·프리셋 수치는 전부 가정값
 - 스키마 토큰 수 미측정 (설계 목표 1,000 이내, 검증 안 함)
-- GitHub 공개·배포 안 함 (로컬 프로토타입)
+- GitHub 공개 레포(`ymchominzzo/choreo`) — `vendor/`는 `.gitignore`라 새 클론에선 `pip install "mcp>=2.3.0"` 필요
 
 검격 어휘 판정: 2D 근사·가정 상수(몸 반폭 0.25m, 팔 리치 0.7m, 후미코미 +0.4m, 런지 +0.5m, 접촉 param forte=0.25/mid_blade=0.5/tip=0.95, shield=0.35/forearm=0.45/wrist=0.35/hand=0.30, 근접 리치 punch=0.75/elbow=0.50/knee=0.65/pommel=0.80/shield_bash=0.70/grapple=0.60m). lint 규칙 penetration/contact/timing. `test_duel.py`에 kendo vs fencing, iaido vs hema, gladiator vs hema, krav-maga vs kendo 매치 검증 포함.
 
