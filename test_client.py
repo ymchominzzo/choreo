@@ -70,5 +70,14 @@ async def main():
             insp = json.loads(text(await s.call_tool("inspect", {})))
             print("INSPECT preset:", insp["preset"], "entities:", insp["entities"])
             print("TX restore:", text(await s.call_tool("tx", {"action": "restore", "name": "s1"})))
+            vp = json.loads(text(await s.call_tool("vector_layer_presets", {})))
+            ve = json.loads(text(await s.call_tool(
+                "vector_layers_eval", {"preset": "sword_clash", "frames": 48})))
+            vc = json.loads(text(await s.call_tool(
+                "vector_layers_compile", {"preset": "sword_clash",
+                    "scene": json.dumps({"subject_motion": "돌진", "camera_motion": "트래킹"})})))
+            print("VECTOR presets:", [p["name"] for p in vp["presets"]],
+                  "eval passed:", ve["passed"], "compile double_count ok:",
+                  vc["double_count"]["ok"], "ref:", vc["reference_frame"])
 
 asyncio.run(main())

@@ -22,6 +22,7 @@ python3 test_prompt_compile.py  # 프롬프트 컴파일 층 테스트 (vendor �
 python3 test_steel_parallel.py  # Steel 병렬 구조 테스트 (vendor 불필요)
 python3 test_detail_fields.py   # 디테일 상향 보정 층 테스트 (vendor 불필요)
 python3 test_video_extract.py   # 남의 영상 분석 추출 테스트 (vendor 불필요)
+python3 test_vector_layers.py   # 벡터 층(스타일·배경·카메라) 엔진 + 수용 테스트 5종 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -36,6 +37,8 @@ MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 | `inspect` | 없음 | 커밋된 씬 상태·이벤트·lint 조회 |
 | `tx` | `action=snapshot\|restore\|list`, `name` | 스냅샷 관리 |
 | `export` | `path`, `lens`, `style`, `passes` (전부 선택) | 타임라인 JSON + 렌즈 투영 프레임. `style`=팩 이름으로 export 시점 교체, `passes=previz`면 skeleton/depth/pose/clay 패스 추가 |
+
+벡터 층 도구 4개(`vector_layer_presets`, `vector_layers_lint`, `vector_layers_eval`, `vector_layers_compile`)가 2026-12-19에 추가됐다 — 아래 "벡터 층 엔진" 절 참고.
 
 ## DSL 부분집합 (실제 파싱되는 것만)
 
@@ -578,3 +581,77 @@ directingskill timeline-spec(5축·키프레임·램프·전환) 소비. 세 갈
 구간 겹침, 램프 곡선. explore 단계 누락은 warning, execute는 error.
 선언·손실 기록까지가 천장, 모델 준수 보장 없음. 평면 프리미티브로
 DSL 인과 층을 대체하지 않는다.
+
+## 벡터 층 엔진 (vector_layers.py, 2026-12-19)
+
+설계 문서 `docs/vector-layer-design-20261219.md`(\"스타일·배경·카메라 벡터 층 설계\")의
+3·5·6·7·8절 구현. 스타일·배경·카메라를 물리 객체와 같은 **상태 벡터 + 속도 + 선언된
+결합 간선 + 불변조건 투영**으로 다룬다. 생성기 밖의 선언·컴파일·검수 층이다.
+
+- **층과 차원**: `style` 16, `background` 12, `camera` 9, `affect` 8, `subject` 6 (총 51차원,
+  `CHANNELS`/`LAYER_DIMS`).
+- **상태식**: `v[L](t+1) = v[L](t) + Σ gain·transfer(Δstate[from](t-lag)) − damping·v[L](t)`,
+  `state[L](t+1) = project_invariants(state[L](t) + v[L](t+1))`. `Δstate[from]`는 소스
+  채널의 앵커 대비 편차(`state−anchor`; 동적 채널은 앵커 0). 프레임 차분을 쓰면 일정한
+  팬에서 시차가 0이 되므로 편차를 쓴다.
+- **결합 간선**(선언된 것만): `{from, to, gain, lag_frames, transfer, clamp}`.
+  주소는 `layer.channel`(예: `subject.velocity`, `camera.velocity`, `background.parallax`,
+  `style.intensity`). transfer 5종: `linear`, `saturating`(tanh), `impulse_decay`
+  (피크 홀드 감쇠 `y=max(x, decay·y_prev)`), `spring`(목표 편차와 현재 편차의 차 —
+  gain=스프링 강성, 층 damping=마찰이라 카메라가 피사체 속도를 추종), `hold_step`
+  (`hold_frames`마다 표본 유지, 다이얼 hold_scale로 길이 스케일).
+- **불변조건 투영** (`project_invariants`):
+  - `style`: 앵커 반경 상한(`anchor_radius`, 기본 0.35, 최대 0.5 초과 선언은 오류), 앵커
+    복원(`anchor_restore`, 기본 0.015/프레임 — 충격 후 감쇠), 팔레트 비중 비음수·합=1
+    (4슬롯), 정체성 표류 상한.
+  - `camera`: `axis_side` 부호 고정(앵커 ±1; 밀리면 위반 기록 후 복원), `lens_mm`>0.
+  - `background`: `parallax = −k·camera.velocity`(부호 = −카메라 방향; k는 선언된
+    `parallax_gain` 또는 카메라→시차 간선 |gain|), 깊이 층 속도 `speed_near/mid/far =
+    parallax × depth_weight`(near > mid > far 단조), 수평선 범위 `[0.05, 0.95]`.
+    자체 환경 항은 `wind_x/y`, `particle_flow_x/y`, `fog_density`, `ambient_sway`,
+    `env_parallax` 환경 채널에만 살고 시차 부호 채널에 들어가지 않는다.
+  - `affect`: 건드리지 않는다(입력 층). affect→style 간선은 허용, style→affect 간선은
+    금지(`affect_reverse_inference`, 역추론 오류 방지).
+- **다이얼** `realistic`/`cinematic`/`cartoon`: gain_scale(1.0/1.35/2.0),
+  clamp_scale(1.0/1.15/1.5), hold_scale(1.0/1.5/3.0)로 gain·clamp·홀드 길이를 스케일.
+- **장르 프리셋 3종** (`PRESETS`, `presets()`):
+  - `sword_clash`(검격, cinematic): 피사체 속도→카메라 스프링(gain 0.65, lag 4),
+    카메라→배경 시차 −0.8, 임팩트 에너지→스타일 강도 0.25 impulse_decay,
+    각성→채도 0.3 lag 6 saturating.
+  - `chase`(추격, cinematic): 카메라 추종 0.8·lag 3, 시차 −0.9, 속도→스미어 0.3,
+    임팩트→강도 0.2, 두려움→선 굵기 0.15, 각성→채도 0.25.
+  - `static_dialogue`(정적 대화, realistic): 카메라 추종 0.25·lag 6, 시차 −0.3,
+    각성→채도 0.15 lag 8, 긴장→프레임 홀드 hold_step lag 4(홀드 2프레임).
+  - `demo_inputs(name, frames, fps)`는 합성 시뮬레이션용 결정론 드라이버 시리즈
+    (sword_clash는 설계 7절과 같은 t=3s·7s 임팩트 2회).
+- **린트** (`validate_declaration`): 순환 + sum|gain|>1 차단(`coupling_cycle_divergence`,
+  다이얼 스케일 반영), 순환 ≤1은 경고, `background` 독립 선언·시차 양수 gain·비카메라
+  시차 구동 차단, `camera.axis_side` 부호 충돌/0 차단, `style.anchor_radius`>0.5 차단·null
+  경고, 팔레트 비중 검사, style→affect 역추론 차단, 미지 채널·transfer 거부, 고정 앵커
+  층 없음 경고.
+- **컴파일** (`compile_vector_prompt`): 이중 계산 방지 규칙 — 피사체 절대 운동과 카메라
+  절대 운동을 동시에 쓰지 않는다. 피사체→카메라 추종 간선이 있으면 `reference_frame=
+  subject`(카메라는 피사체 기준 좌표의 상대 운동, 지연 프레임 명시), 아니면 `camera` 기준
+  (피사체는 상대 운동). 명시적 `reference_frame`이 우선. 결과에 `motion_statements`,
+  `double_count {subject_absolute, camera_absolute, ok}`, `checklist`, 측정 가능/선언 전용
+  변수 분리 목록을 담는다. `prompt_compile.compile_prompt(spec)`이 최상위
+  `vector_layers` 키(선언 dict 또는 `{declaration, scene}`)를 받아 이 컴파일을 합친다.
+- **MCP 도구 4개** (stdio `server.py`, JSON 문자열 반환):
+  - `vector_layer_presets(name="")` — 프리셋 목록 또는 하나의 선언 JSON
+  - `vector_layers_lint(declaration="", preset="", dial="")` — 선언 린트(verdict/1)
+  - `vector_layers_eval(declaration="", preset="", frames=240, fps=24, dial="",
+    inputs="", include_series=False)` — 궤적 시뮬레이션 + 지표(카메라-피사체 상관·지연
+    상관, 스타일-임팩트 상관, 앵커 거리, 시차 오차/부호/단조, 팔레트 합 오차)
+  - `vector_layers_compile(declaration="", preset="", scene="")` — 프롬프트 조각·체크리스트
+- **수용 테스트** (`test_vector_layers.py`, 설계 6절 5종 모두 포함):
+  1. 발산 차단: 순환 + sum|gain|>1 선언을 lint가 차단(다이얼 스케일 반영), evaluate는 궤적 없이
+     롤백. 순환 ≤1은 경고만.
+  2. 표류: 임팩트 100회 누적 후 style 앵커 거리 ≤ 반경(0.35), 팔레트 합=1 매 프레임;
+     무앵커 대조군은 반경을 한참 넘어 표류.
+  3. 시차: 카메라 우이동 시 배경 층 속도 전부 음수·깊이 순 단조, `parallax=−k·camera.velocity`
+     오차 0(구조적); 좌이동은 전부 양수.
+  4. 이중 계산: 컴파일 출력에 피사체 절대 운동과 카메라 절대 운동이 동시에 나타나지 않음.
+  5. 결정론: 같은 선언 재실행 시 채널 궤적·지표가 정확히 동일.
+- **한계**: 설계 7절과 같이 시뮬레이션은 선언 층 내부의 일관성만 증명한다. 생성기가
+  컴파일된 프롬프트를 따르는지는 별개 문제이고 보장·측정하지 않는다(5절 1번). 모든 수치
+  기본값·다이얼 스케일·프리셋 gain은 합성 시뮬레이션으로 조정한 **가정값**이다.

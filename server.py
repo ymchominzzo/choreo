@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp.server.mcpserver import MCPServer
 from engine import parse, evaluate, build_frames, build_previz, check as engine_check
+import vector_layers as _vector_layers
 
 mcp = MCPServer("choreo")
 state = {"dsl": None, "result": None, "snapshots": {}}
@@ -95,6 +96,77 @@ def export(path: str = "", lens: str = "", style: str = "",
         return json.dumps({"written": path, "events": len(payload["events"])},
                           ensure_ascii=False)
     return json.dumps(payload, ensure_ascii=False)
+
+# --- vector layers (style / background / camera, 2026-12-19) ---
+
+def _vector_declaration(declaration: str = "", preset: str = ""):
+    if declaration and str(declaration).strip():
+        return json.loads(declaration)
+    if preset:
+        return _vector_layers.presets(preset)
+    raise ValueError("give declaration (JSON string) or preset name")
+
+@mcp.tool()
+def vector_layer_presets(name: str = "") -> str:
+    """Vector-layer genre presets (sword_clash, chase, static_dialogue).
+    Empty name lists them; a name returns that declaration JSON."""
+    try:
+        return json.dumps(_vector_layers.presets(name or None), ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"error": str(ex)}, ensure_ascii=False)
+
+@mcp.tool()
+def vector_layers_lint(declaration: str = "", preset: str = "",
+                       dial: str = "") -> str:
+    """Lint a vector-layer declaration: cycles/gain sum, parallax sign,
+    axis_side, anchor radius, affect reverse inference, channels/transfers."""
+    try:
+        decl = _vector_declaration(declaration, preset)
+        result = _vector_layers.validate_declaration(decl, dial=dial or None)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
+
+@mcp.tool()
+def vector_layers_eval(declaration: str = "", preset: str = "",
+                       frames: int = 240, fps: int = 24, dial: str = "",
+                       inputs: str = "", include_series: bool = False) -> str:
+    """Simulate style/background/camera layer trajectories + invariants.
+    declaration/preset: JSON declaration or preset name. inputs: JSON object
+    {'layer.channel': [per-frame values]}; if omitted with a preset, the
+    preset's deterministic demo driver series is used. dial overrides the
+    declaration dial (realistic|cinematic|cartoon). Returns metrics,
+    invariant_violations, lint; include_series adds channel_series (51
+    channels x frames)."""
+    try:
+        decl = _vector_declaration(declaration, preset)
+        if inputs and str(inputs).strip():
+            driver = json.loads(inputs)
+        elif preset and not (declaration and str(declaration).strip()):
+            driver = _vector_layers.demo_inputs(preset, frames=frames, fps=fps)
+        else:
+            driver = None
+        result = _vector_layers.evaluate(
+            decl, inputs=driver, frames=int(frames), fps=int(fps),
+            dial=dial or None, series=bool(include_series))
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
+
+@mcp.tool()
+def vector_layers_compile(declaration: str = "", preset: str = "",
+                          scene: str = "") -> str:
+    """Compile vector-layer declaration + scene motion into prompt fragments.
+    One reference frame rule: subject absolute + camera absolute motion are
+    never both emitted (camera follow becomes relative to the subject, etc.).
+    scene: JSON {'subject_motion': str, 'camera_motion': str} (optional)."""
+    try:
+        decl = _vector_declaration(declaration, preset)
+        scene_obj = json.loads(scene) if scene and str(scene).strip() else None
+        result = _vector_layers.compile_vector_prompt(decl, scene=scene_obj)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
 
 if __name__ == "__main__":
     mcp.run()

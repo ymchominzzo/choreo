@@ -216,7 +216,7 @@ _ABSTRACT_EMOTIONS = {
 _KNOWN_TOP_KEYS = {
     "trace_id", "subject", "character_weights", "facs", "palette",
     "contact", "formation", "timing", "performance", "timeline",
-    "extra_fragments", "negative",
+    "vector_layers", "extra_fragments", "negative",
 }
 
 
@@ -944,6 +944,9 @@ def compile_prompt(spec):
     performance {global, shots[{t_start, t_end, who, shot,
     physical[], facs?, forbidden[]}], dialogue[{line, pre_state,
     trigger_word, emphasis, gaze_body, breath_pause, end_state}]},
+    timeline {stage, segments:[...]} (three-way timeline compile),
+    vector_layers {dial?, layers?, couplings?, reference_frame?} or
+    {declaration, scene} (vector-layer compile with one reference frame),
     extra_fragments [str] (verbatim), negative [str] (verbatim).
     Any other key is recorded in unsupported, never silently ignored.
     """
@@ -976,6 +979,31 @@ def compile_prompt(spec):
         timeline_result = timeline_compile(spec["timeline"])
         c.fragments.extend(timeline_result["prompt_fragments"])
         c.unsupported.extend(timeline_result["unsupported"])
+    vector_result = None
+    if "vector_layers" in spec:
+        # local import: works when loaded from the checkout (film-pipeline
+        # loads this module by file path, so the module directory may not
+        # be on sys.path).
+        import os as _os
+        import sys as _sys
+        try:
+            import vector_layers as _vector_layers
+        except ModuleNotFoundError:
+            _here = _os.path.dirname(_os.path.abspath(__file__))
+            if _here not in _sys.path:
+                _sys.path.insert(0, _here)
+            import vector_layers as _vector_layers
+        vl_spec = spec["vector_layers"]
+        if isinstance(vl_spec, dict) and (
+                "declaration" in vl_spec or "scene" in vl_spec):
+            declaration = vl_spec.get("declaration") or {}
+            scene = vl_spec.get("scene") or {}
+        else:
+            declaration, scene = vl_spec, {}
+        vector_result = _vector_layers.compile_vector_prompt(declaration,
+                                                             scene=scene)
+        c.fragments.extend(vector_result["prompt_fragments"])
+        c.unsupported.extend(vector_result["unsupported"])
     for field, prefix in (("extra_fragments", ""), ("negative", "피할 것: ")):
         if field not in spec:
             continue
@@ -996,6 +1024,8 @@ def compile_prompt(spec):
            "unsupported": c.unsupported}
     if timeline_result is not None:
         out["timeline_compile"] = timeline_result
+    if vector_result is not None:
+        out["vector_layer_compile"] = vector_result
     if "trace_id" in spec:
         out["trace_id"] = _jsonable(spec["trace_id"])
     return out
