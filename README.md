@@ -23,6 +23,7 @@ python3 test_steel_parallel.py  # Steel 병렬 구조 테스트 (vendor 불필�
 python3 test_detail_fields.py   # 디테일 상향 보정 층 테스트 (vendor 불필요)
 python3 test_video_extract.py   # 남의 영상 분석 추출 테스트 (vendor 불필요)
 python3 test_vector_layers.py   # 벡터 층(스타일·배경·카메라) 엔진 + 수용 테스트 5종 (vendor 불필요)
+python3 test_action_blocking.py  # 실사 액션 블로킹(진영·인물고정·임의이동·물리 인과·off-hand) 린트·컴파일 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -701,3 +702,60 @@ DSL 인과 층을 대체하지 않는다.
 - **한계**: 설계 7절과 같이 시뮬레이션은 선언 층 내부의 일관성만 증명한다. 생성기가
   컴파일된 프롬프트를 따르는지는 별개 문제이고 보장·측정하지 않는다(5절 1번). 모든 수치
   기본값·다이얼 스케일·프리셋 gain은 합성 시뮬레이션으로 조정한 **가정값**이다.
+
+
+## 액션 블로킹 엔진 (action_blocking.py, 2026-12-19)
+
+〈좀비 대량 학살전〉 4컷 실사 실패 포스트모템(`work/zombie_action/postmortem_lessons.md`)의
+교정 규칙을 선언·린트·컴파일로 옮긴 층. 생성기 밖의 선언·검사 층이며 모델 준수를 보장하지
+않는다. 어휘 가이드는 directingskill `action-blocking` 스킬, 프롬프트 산문 린트는 Canvaslint
+`blocking_prompt_*`, 통합은 film-pipeline-mcp `prepare_shot(blocking=...)`.
+
+- **구조 선언** `blocking: {layout, cast, actions, movements}` →
+  `validate_blocking(decl)` (verdict/1, tool `action_blocking`).
+  - **진영 분리**: `cast[].faction: "ally" | "enemy"`(옵셔널, 기존 결투 씬 하위 호환).
+    faction이 선언되면 `ally → ally` 공격·사격·타격(`blocking_friendly_fire` 오류),
+    아군을 향한 `facing`, 등 뒤 사선(`line: behind_self`)을 막는다. `enemy` vs `enemy`·
+    faction 미선언 씬은 그대로 통과.
+  - **진영 간 외형·실루엣 대비**(`blocking_faction_contrast`): ally·enemy 공존 시 각 진영
+    `silhouette`(명도·복장·자세) 선언, 미선언은 경고, 두 진영이 같은 실루엣 문자열이나
+    같은 `colors`를 쓰면 오류.
+  - **인물 고정**(`blocking_figure_lock`): 주연은 `lane: left|center|right` 또는
+    `at: [x,z]` + `facing` 필수, 적군은 `zone`(foreground/midground_left·center·right,
+    background) 또는 `at`. 같은 레인 두 주연 + 분리/이동 선언 없음은
+    `blocking_lane_collision`.
+  - **3D 입체 사선 배치**: `layout: diagonal_3q` 표준, `front=…, back=…` 같은 2D 평면
+    분할은 `blocking_layout_plane_split` 오류, 미선언·비사선은 `blocking_layout_missing` 경고.
+  - **임의 이동 차단**(`blocking_move_unannounced`): `weave/dart_behind/step_over/
+    cross_behind/slide_between/vault_over/pass_each_other` action은 같은 actor의
+    `movements` 선언(kind·path·t_start/t_end, `lane_change`는 from/to)이 있을 때만 통과.
+  - **근접 거리**(`blocking_melee_range`): 근접 action은 `contact: {part, distance_m}`이
+    있고 `distance_m`이 0.5~1.0m(팔 닿는 거리, 가정) 안이어야 한다. `target`이 cast에
+    없으면 `blocking_target_unknown`.
+  - **사격 off-hand 고정**(`blocking_offhand_unpinned`): 총기 cast/사격은 `off_hand`나
+    `grip`에 `two-handed pistol grip` 또는 `off-hand tucked at chest/hip guard`가 필요.
+    잡기와 사격을 한 action/문장에 섞거나(contact 대상 없음), 대상·거리 없는 허공 잡기도 오류.
+  - **물리 인과 3박자**(`blocking_physics_causation`): 넘어짐·밀림·낮춤 동사(`shove`, `kick`,
+    `thrust`, …)나 `effect: shove_flat|hurled_backward|drops_low`에는
+    `causation: {contact_part, force_dir, collapse}`([접촉 부위 → 힘 방향 → 붕괴/회피 자세])
+    필요. `contact.part`가 contact_part를 대신할 수 있다.
+  - **과장 트리거**(`blocking_exaggeration_trigger`, warning): sparks·spinning brass casing·
+    bright muzzle flash·muzzle flash floods·rolling blast·colossal arc 등.
+- **프롬프트 산문 스캔** `lint_action_text(text, declaration=None, cast_names=None)` (verdict/1,
+  tool `action_blocking_text`): `blocking_prompt_weave`(선언 movements가 덮으면 통과),
+  `blocking_prompt_depth_plane`, `blocking_prompt_melee_range`, `blocking_prompt_friendly_fire`,
+  `blocking_prompt_exaggeration`, `blocking_prompt_physics_causation`(문장별 3박자 확인),
+  `blocking_prompt_offhand`(사격 문장 off-hand 고정, 잡기+사격 한 문장 혼합, 허공 잡기).
+- **컴파일** `compile_blocking(decl)` (`blocking-compile/1`): 3/4 사선 스테이징·cast 잠금
+  (레인·facing·off-hand)·진영 대비·선언된 이동·action 문장(접촉→힘→붕괴)·고정 어휘
+  (`brief crisp muzzle pop`, `black liquid splash`) 영어 프롬프트 조각. 과장 트리거·미지
+  동사·비사선 layout은 `unsupported`에 `dropped`.
+- **배선**: `timeline_compile`은 구간 5축 산문에 `lint_action_text`를 돌리고(explore는
+  warning, execute는 error) `timeline.blocking`이 있으면 검증·컴파일 결과를 `blocking`에
+  싣는다. `compile_prompt`는 최상위 `blocking` 키를 받아 컴파일을 합치고
+  `blocking_compile`에 남긴다.
+- **MCP 도구 2개** (stdio `server.py`): `action_blocking_lint(text, declaration, cast_names)` — 산문 스캔 + 구조 선언 린트, `action_blocking_compile(declaration)` — 프롬프트 조각·손실 기록.
+- **테스트** `test_action_blocking.py`(52 tests): 구조 린트 규칙별 통과/실패(진영·실루엣
+  대비·레인·3/4 사선·이동·근접 거리·타깃·오사·3박자·off-hand·허공 잡기·과장), 산문 스캔
+  (좀비 프롬프트 텍스트 전 규칙 검출/깨끗한 문장 통과/선언 movements·off-hand 억제),
+  컴파일 조각·손실 기록, `timeline_compile`·`compile_prompt` 연계·결정론.

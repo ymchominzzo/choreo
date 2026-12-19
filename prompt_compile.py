@@ -216,7 +216,7 @@ _ABSTRACT_EMOTIONS = {
 _KNOWN_TOP_KEYS = {
     "trace_id", "subject", "character_weights", "facs", "palette",
     "contact", "formation", "timing", "performance", "timeline",
-    "vector_layers", "extra_fragments", "negative",
+    "vector_layers", "blocking", "extra_fragments", "negative",
 }
 
 
@@ -1173,6 +1173,55 @@ def _entity_time_fragments(info, label, seg, is_release):
     return frags
 
 
+def _action_blocking_module():
+    """Load action_blocking by natural name (film-pipeline loads this module
+    by file path, so its own directory may not be on sys.path)."""
+    import os as _os
+    import sys as _sys
+    try:
+        import action_blocking as _ab
+    except ModuleNotFoundError:
+        _here = _os.path.dirname(_os.path.abspath(__file__))
+        if _here not in _sys.path:
+            _sys.path.insert(0, _here)
+        import action_blocking as _ab
+    return _ab
+
+
+def _blocking_text(segs):
+    """Segment prose fed to the action-blocking prompt scan."""
+    parts = []
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        for axis in ("subject", "scene", "motion", "spatial"):
+            val = seg.get(axis)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+    return "\n".join(parts)
+
+
+def _merge_blocking_result(blocking, lint, fragments, unsupported, stage):
+    """Fold a blocking result's lint/compile/summary into timeline outputs."""
+    sev = "error" if stage == "execute" else "warning"
+    text_scan = blocking.get("text_lint")
+    if text_scan:
+        for item in text_scan.get("lint", []):
+            # prompt-prose scan is heuristic: explore downgrades to warning
+            item_sev = sev if item["severity"] == "error" else item["severity"]
+            lint.append({"rule": item["rule"], "ok": item["ok"],
+                         "severity": item_sev, "detail": item["detail"]})
+    validate = blocking.get("validate")
+    if validate:
+        for item in validate.get("lint", []):
+            lint.append({"rule": item["rule"], "ok": item["ok"],
+                         "severity": item["severity"], "detail": item["detail"]})
+    compile_res = blocking.get("compile")
+    if compile_res:
+        fragments.extend(compile_res.get("prompt_fragments") or [])
+        unsupported.extend(compile_res.get("unsupported") or [])
+
+
 def timeline_compile(spec):
     """Compile a timeline-spec dict three ways + lint.
 
@@ -1307,6 +1356,27 @@ def timeline_compile(spec):
                               "human_eye": True})
         prev_et_info = et_info
 
+    # ---- action blocking (2026-12-19): figure lock · unannounced move ·
+    # reach · causation · off-hand · faction.  Prose scan over the segment
+    # axes + optional structured `blocking` declaration.
+    blocking_out = None
+    blocking_decl = spec.get("blocking") if isinstance(spec.get("blocking"), dict) else None
+    seg_text = _blocking_text(segs)
+    if seg_text.strip() or blocking_decl is not None:
+        ab = _action_blocking_module()
+        text_scan = ab.lint_action_text(seg_text, declaration=blocking_decl)
+        validate_res = compile_res = None
+        if blocking_decl is not None:
+            validate_res = ab.validate_blocking(blocking_decl)
+            compile_res = ab.compile_blocking(blocking_decl)
+        blocking_out = {"text_lint": text_scan, "validate": validate_res,
+                        "compile": compile_res}
+        _merge_blocking_result(blocking_out, lint, fragments, unsupported,
+                               stage)
+        if blocking_decl is not None:
+            for entry in checklist:
+                entry["check"].append("블로킹(레인·방향·접촉 거리·진영)")
+
     # entity_time release boundary: a frozen segment must be followed by a
     # release segment declaring every entity rate 1.0, color full at the
     # frozen segment's t_end boundary.
@@ -1381,6 +1451,8 @@ def timeline_compile(spec):
            "unsupported": unsupported,
            "limit": "declaration + loss record only; model compliance "
                     "not guaranteed"}
+    if blocking_out is not None:
+        out["blocking"] = blocking_out
     if "trace_id" in spec:
         out["trace_id"] = _jsonable(spec["trace_id"])
     return out
@@ -1435,6 +1507,20 @@ def compile_prompt(spec):
         c.fragments.extend(timeline_result["prompt_fragments"])
         c.unsupported.extend(timeline_result["unsupported"])
     vector_result = None
+    blocking_result = None
+    if "blocking" in spec:
+        ab = _action_blocking_module()
+        blocking_decl = spec["blocking"]
+        if isinstance(blocking_decl, dict):
+            validate_res = ab.validate_blocking(blocking_decl)
+            compile_res = ab.compile_blocking(blocking_decl)
+            c.fragments.extend(compile_res["prompt_fragments"])
+            c.unsupported.extend(compile_res["unsupported"])
+            blocking_result = {"validate": validate_res,
+                               "compile": compile_res}
+        else:
+            c.lose("blocking", blocking_decl,
+                   "blocking must be an object declaration", "dropped")
     if "vector_layers" in spec:
         # local import: works when loaded from the checkout (film-pipeline
         # loads this module by file path, so the module directory may not
@@ -1481,6 +1567,8 @@ def compile_prompt(spec):
         out["timeline_compile"] = timeline_result
     if vector_result is not None:
         out["vector_layer_compile"] = vector_result
+    if blocking_result is not None:
+        out["blocking_compile"] = blocking_result
     if "trace_id" in spec:
         out["trace_id"] = _jsonable(spec["trace_id"])
     return out

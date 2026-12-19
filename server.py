@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp.server.mcpserver import MCPServer
 from engine import parse, evaluate, build_frames, build_previz, check as engine_check
 import vector_layers as _vector_layers
+import action_blocking as _action_blocking
 
 mcp = MCPServer("choreo")
 state = {"dsl": None, "result": None, "snapshots": {}}
@@ -165,6 +166,56 @@ def vector_layers_compile(declaration: str = "", preset: str = "",
         scene_obj = json.loads(scene) if scene and str(scene).strip() else None
         result = _vector_layers.compile_vector_prompt(decl, scene=scene_obj)
         return json.dumps(result, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
+
+# --- action blocking (figure lock / unannounced move / causation / faction, 2026-12-19) ---
+
+@mcp.tool()
+def action_blocking_lint(text: str = "", declaration: str = "",
+                         cast_names: str = "") -> str:
+    """Lint action-blocking prose and/or a blocking declaration.
+    text: prompt prose -> blocking_prompt_* rules (unannounced crossing, 2D
+    front/back plane, melee without 0.5-1.0 m contact, friendly fire,
+    exaggeration triggers, result-only knockdown without [contact -> force ->
+    collapse], shooting without off-hand pin / grapple+shoot mix).
+    declaration: JSON blocking {layout, cast, actions, movements} ->
+    validate_blocking (figure lock, lane, 3/4 diagonal layout, faction
+    ally/enemy targeting + silhouette/colour contrast, movement paths, melee
+    contact band, causation triad, off-hand pin). cast_names: JSON list."""
+    try:
+        decl = json.loads(declaration) if declaration and str(declaration).strip() else None
+        names = json.loads(cast_names) if cast_names and str(cast_names).strip() else None
+        out = {"schema": "action-blocking-lint/1", "text": None,
+               "declaration": None}
+        if decl is not None:
+            out["declaration"] = _action_blocking.validate_blocking(decl)
+        if text and str(text).strip():
+            out["text"] = _action_blocking.lint_action_text(
+                text, declaration=decl, cast_names=names)
+        if out["text"] is None and out["declaration"] is None:
+            raise ValueError("give text and/or declaration")
+        passed = True
+        for key in ("text", "declaration"):
+            if isinstance(out.get(key), dict):
+                passed = passed and bool(out[key].get("passed"))
+        out["passed"] = passed
+        return json.dumps(out, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
+
+@mcp.tool()
+def action_blocking_compile(declaration: str = "") -> str:
+    """Blocking declaration (JSON) -> English prompt fragments + losses
+    (3/4 diagonal staging, cast locks, faction contrast, declared movements,
+    contact->force->collapse actions, brief crisp muzzle pop / black liquid
+    splash vocabulary)."""
+    try:
+        decl = json.loads(declaration) if declaration and str(declaration).strip() else None
+        if decl is None:
+            raise ValueError("give declaration (JSON string)")
+        return json.dumps(_action_blocking.compile_blocking(decl),
+                          ensure_ascii=False)
     except Exception as ex:
         return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
 
