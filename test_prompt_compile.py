@@ -3,7 +3,7 @@
 every loss recorded in unsupported (no silent disappearance)."""
 import json
 
-from prompt_compile import compile_prompt
+from prompt_compile import compile_prompt, timeline_compile
 
 
 def frags(r):
@@ -181,6 +181,22 @@ def test_performance():
     assert losses(r, "performance.dialogue[0].end_state", "partial")
 
 
+def test_timeline():
+    seg={"t_start":0,"t_end":4,"subject":"검사","scene":"골목","motion":"칼을 들어 올림","spatial":"화면 왼쪽","camera":{"lens_mm":35,"move":"고정"},"transition":"hard_cut","speed_ramp":[{"t":0,"rate":1},{"t":3,"rate":0.5}],"subtitle":"온다"}
+    r=timeline_compile({"trace_id":"t1","stage":"execute","segments":[seg]})
+    assert r["passed"] and r["trace_id"]=="t1", r["errors"]
+    assert r["timeline_json"]["events"][0]["subtitle"]=="온다"
+    assert r["checklist"] and r["critique_pair"]["critique"] is None
+    bad=timeline_compile({"segments":[{"t_start":0,"t_end":2,"motion":"카메라 줌인","spatial":"웅장하게","axis_cross":True}]})
+    assert not bad["passed"]
+    rules={x["rule"] for x in bad["errors"]}
+    assert {"subject_camera_confusion","vague_adjective","axis_cross"} <= rules, rules
+    loose=timeline_compile({"stage":"explore","segments":[{"t_start":0,"t_end":1,"subject":"x"}]})
+    assert loose["passed"] and loose["warnings"]
+    r2=compile_prompt({"timeline":{"segments":[seg]}})
+    assert r2["timeline_compile"]["passed"] and r2["prompt_fragments"]
+
+
 if __name__ == "__main__":
     test_character_weights()
     test_facs()
@@ -189,4 +205,5 @@ if __name__ == "__main__":
     test_formation_timing()
     test_trace_unknown_and_determinism()
     test_performance()
-    print("test_prompt_compile: PASS (7 groups)")
+    test_timeline()
+    print("test_prompt_compile: PASS (8 groups)")

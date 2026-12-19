@@ -215,7 +215,7 @@ _ABSTRACT_EMOTIONS = {
 
 _KNOWN_TOP_KEYS = {
     "trace_id", "subject", "character_weights", "facs", "palette",
-    "contact", "formation", "timing", "performance",
+    "contact", "formation", "timing", "performance", "timeline",
     "extra_fragments", "negative",
 }
 
@@ -800,6 +800,137 @@ class _Compiler:
                       "not prompt wording; not compiled", "dropped")
 
 
+# --- timeline compile (2026-12-19, directingskill timeline-spec consumer) ---
+# Three-way compile: generation prompt / composition timeline JSON /
+# inspection checklist, plus a spec+critique pair template. The timeline
+# JSON is for subtitle/title/beat composition only; it is not generation
+# physics and does not replace previz. Declaration + loss record is the
+# ceiling: no model-compliance guarantee. Flat primitive lists must not
+# replace choreo DSL causality; this is a declaration layer above it.
+_TIMELINE_AXES = ("subject", "scene", "motion", "spatial", "camera")
+_TRANSITIONS = {"hard_cut", "match_cut", "action_cut", "j_cut", "l_cut",
+                "dissolve", "whip_pan", "neutral_insert"}
+_CAMERA_WORDS = ("카메라", "줌인", "줌아웃", "팬", "틸트", "돌리", "트래킹",
+                 "zoom", "pan", "tilt", "dolly", "tracking")
+_VAGUE_ADJECTIVES = {"웅장하게", "역동적으로", "멋지게", "cinematic",
+                     "dynamic", "epic", "dramatic"}
+
+
+def timeline_compile(spec):
+    """Compile a timeline-spec dict three ways + lint.
+
+    Input: {trace_id?, stage: explore|execute, segments: [{t_start, t_end,
+    subject, scene, motion, spatial, camera{angle,height_m,lens_mm,
+    focus_m,move}, speed_ramp[{t,rate}], transition, axis_cross?,
+    state_diff?, subtitle?}]}. explore stage: missing axes are warnings;
+    execute stage: errors. Returns timeline-compile/1 dict.
+    """
+    if not isinstance(spec, dict):
+        raise TypeError("timeline spec must be a dict")
+    stage = spec.get("stage", "execute")
+    lint, unsupported, fragments, events, checklist = [], [], [], [], []
+
+    def add(rule, ok, severity, detail):
+        lint.append({"rule": rule, "ok": ok, "severity": severity,
+                     "detail": detail})
+
+    if stage not in ("explore", "execute"):
+        add("stage", False, "error", f"unknown stage {stage!r}")
+        stage = "execute"
+    segs = spec.get("segments")
+    if not isinstance(segs, list) or not segs:
+        add("segments", False, "error", "segments must be a non-empty list")
+        segs = []
+    prev_end = None
+    for i, seg in enumerate(segs):
+        src = f"timeline.segments[{i}]"
+        if not isinstance(seg, dict):
+            add("segment", False, "error", f"{src} must be an object")
+            continue
+        t0, t1 = seg.get("t_start"), seg.get("t_end")
+        timed = _is_number(t0) and _is_number(t1) and t1 > t0
+        add("segment_time", bool(timed), "error",
+            f"{src} t {t0}-{t1}")
+        if timed and prev_end is not None and t0 < prev_end:
+            add("segment_overlap", False, "error",
+                f"{src} starts {t0} before previous end {prev_end}")
+        if timed:
+            prev_end = t1
+        for axis in _TIMELINE_AXES:
+            present = axis in seg and seg[axis] not in (None, "", {})
+            sev = "error" if stage == "execute" else "warning"
+            add(f"axis_{axis}", bool(present), sev, f"{src}.{axis}")
+            if not present:
+                unsupported.append({"source": f"{src}.{axis}", "value": None,
+                                    "reason": "axis not declared",
+                                    "loss": "dropped"})
+        motion = str(seg.get("motion", ""))
+        camera = seg.get("camera") if isinstance(seg.get("camera"), dict) else {}
+        if any(w in motion for w in _CAMERA_WORDS) and not camera.get("move"):
+            add("subject_camera_confusion", False, "error",
+                f"{src}.motion names camera movement but camera.move unset")
+        for axis in ("subject", "scene", "motion", "spatial"):
+            v = str(seg.get(axis, "")).strip()
+            if v in _VAGUE_ADJECTIVES:
+                add("vague_adjective", False, "error",
+                    f"{src}.{axis} is adjective-only: {v}")
+        if camera and not any(_is_number(camera.get(k)) for k in
+                              ("height_m", "lens_mm", "focus_m")):
+            add("camera_numeric", False,
+                "error" if stage == "execute" else "warning",
+                f"{src}.camera has no numeric field")
+        trans = seg.get("transition")
+        if trans is not None and trans not in _TRANSITIONS:
+            add("transition_enum", False, "error", f"{src} {trans!r}")
+        if seg.get("axis_cross") and trans != "neutral_insert":
+            add("axis_cross", False, "error",
+                f"{src} axis_cross without neutral_insert")
+        ramp = seg.get("speed_ramp") or []
+        if ramp:
+            ok = all(isinstance(r, dict) and _is_number(r.get("t"))
+                     and _is_number(r.get("rate")) and r["rate"] > 0
+                     for r in ramp) and                 [r["t"] for r in ramp] == sorted(r["t"] for r in ramp)
+            add("speed_ramp", bool(ok), "error", f"{src}.speed_ramp")
+        if timed:
+            label = f"[{t0}–{t1}초]"
+            parts = [str(seg[a]) for a in ("subject", "scene", "motion",
+                                           "spatial") if seg.get(a)]
+            if camera.get("move"):
+                parts.append(f"카메라 {camera['move']}")
+            if parts:
+                fragments.append(label + " " + ", ".join(parts))
+            events.append({"t_start": t0, "t_end": t1,
+                           "subtitle": seg.get("subtitle"),
+                           "transition": trans,
+                           "speed_ramp": _jsonable(ramp),
+                           "state_diff": _jsonable(seg.get("state_diff"))})
+            checklist.append({"segment": i, "t_start": t0, "t_end": t1,
+                              "check": ["5축 유지", "축선", "상태 diff",
+                                        "전환 종류"],
+                              "human_eye": True})
+    errors = [x for x in lint if not x["ok"] and x["severity"] == "error"]
+    out = {"schema": "timeline-compile/1", "stage": stage,
+           "passed": not errors, "lint": lint,
+           "errors": errors,
+           "warnings": [x for x in lint if not x["ok"]
+                        and x["severity"] == "warning"],
+           "prompt_fragments": fragments,
+           "timeline_json": {"schema": "composition-timeline/1",
+                             "events": events,
+                             "role": "subtitle/title/beat composition only; "
+                                     "not generation physics, not previz"},
+           "checklist": checklist,
+           "critique_pair": {"spec": _jsonable(spec), "critique": None,
+                             "note": "fill critique after generation; pair "
+                                     "is preference data, not a score"},
+           "unsupported": unsupported,
+           "limit": "declaration + loss record only; model compliance "
+                    "not guaranteed"}
+    if "trace_id" in spec:
+        out["trace_id"] = _jsonable(spec["trace_id"])
+    return out
+
+
 def compile_prompt(spec):
     """Compile a declaration dict into prompt fragments + loss record.
 
@@ -840,6 +971,11 @@ def compile_prompt(spec):
         c.timing(spec["timing"])
     if "performance" in spec:
         c.performance(spec["performance"])
+    timeline_result = None
+    if "timeline" in spec:
+        timeline_result = timeline_compile(spec["timeline"])
+        c.fragments.extend(timeline_result["prompt_fragments"])
+        c.unsupported.extend(timeline_result["unsupported"])
     for field, prefix in (("extra_fragments", ""), ("negative", "피할 것: ")):
         if field not in spec:
             continue
@@ -858,6 +994,8 @@ def compile_prompt(spec):
                "unknown declaration key; no compile rule", "dropped")
     out = {"schema": SCHEMA, "prompt_fragments": c.fragments,
            "unsupported": c.unsupported}
+    if timeline_result is not None:
+        out["timeline_compile"] = timeline_result
     if "trace_id" in spec:
         out["trace_id"] = _jsonable(spec["trace_id"])
     return out
