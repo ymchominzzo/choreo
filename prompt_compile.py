@@ -815,15 +815,383 @@ _CAMERA_WORDS = ("카메라", "줌인", "줌아웃", "팬", "틸트", "돌리", 
 _VAGUE_ADJECTIVES = {"웅장하게", "역동적으로", "멋지게", "cinematic",
                      "dynamic", "epic", "dramatic"}
 
+# --- entity_time (2026-12-19, directingskill timeline-spec entity_time) ---
+# Per-entity time rate + colour for one segment.  rate=0.0 (freeze) is
+# allowed inside entity_time only; global speed_ramp keeps rate>0.
+# rate > 1.0 is allowed (per-entity acceleration / relative speed, e.g.
+# protagonist 1.5 while surrounding enemies react at 0.8-1.0).
+_ENTITY_TIME_COLORS = ("full", "desaturated")
+_ENTITY_TIME_KEYS = {"entity", "rate", "color", "release_on_contact"}
+_TIME_STOP_WORDS = ("시간정지", "시간 정지", "time stop", "time-stop",
+                    "time_stop")
+# Physical evidence the model can picture.  Abstract "시간정지" alone is
+# banned (lint); these sentences replace it.  Assumed prompt wording.
+_TIME_STOP_EVIDENCE = (
+    "공중에 떠 있던 물방울이 그대로 멈춰 있음",
+    "머리카락과 옷자락이 흔들리지 않고 멈춰 있음",
+    "입을 벌린 표정이 그대로 유지됨",
+)
+_SPEED_EVIDENCE = (
+    "빠른 개체의 팔다리 궤적에는 잔상이 길게 끌림",
+    "느린 개체는 같은 동작을 여러 프레임에 걸쳐 천천히 이어 감",
+    "두 개체가 만나는 순간 빠른 쪽이 먼저 도달함",
+)
+_RELEASE_EVIDENCE = (
+    "멈춰 있던 물방울·옷자락·사람들이 원래 속도로 한꺼번에 다시 움직이기 시작함",
+)
+
+
+def _rate_band(rate):
+    """Quantized band (label, description) for an entity rate >= 0."""
+    r = float(rate)
+    if r == 0.0:
+        return "0.0", "완전 정지"
+    if r < 0.5:
+        return "0.0-0.5", "아주 느린"
+    if r < 0.99:
+        return "0.5-1.0", "느린"
+    if r <= 1.01:
+        return "1.0", "정상"
+    if r <= 1.5:
+        return "1.0-1.5", "빠른"
+    return "1.5+", "매우 빠른"
+
+
+def _rate_word(rate):
+    r = float(rate)
+    if r == 0.0:
+        return "정지"
+    if r < 0.5:
+        return "아주 느린"
+    if r < 0.99:
+        return "느린"
+    if r <= 1.01:
+        return "보통"
+    if r <= 1.5:
+        return "빠른"
+    return "매우 빠른"
+
+
+def _contact_records(state_diff):
+    """Contact start/end records declared in state_diff.
+
+    Accepted shapes:
+      {"contacts": [{entity, with|contact_with, contact_start_s|start_s,
+                     contact_end_s|end_s}, ...]}
+      [{... same record ...}, ...]
+      {entity: {with|contact_with, contact_start_s|start_s,
+                contact_end_s|end_s}, ...}
+    """
+    recs = []
+
+    def add_rec(rec, default_entity=None):
+        if not isinstance(rec, dict):
+            return
+        other = rec.get("with", rec.get("contact_with"))
+        start = rec.get("contact_start_s", rec.get("start_s"))
+        end = rec.get("contact_end_s", rec.get("end_s"))
+        if other is None and start is None and end is None:
+            return
+        recs.append({"entity": rec.get("entity", default_entity),
+                     "with": other, "start": start, "end": end})
+
+    if isinstance(state_diff, dict):
+        contacts = state_diff.get("contacts")
+        if isinstance(contacts, list):
+            for rec in contacts:
+                add_rec(rec)
+        for key, val in state_diff.items():
+            if key == "contacts":
+                continue
+            if isinstance(val, dict):
+                add_rec(val, default_entity=key)
+    elif isinstance(state_diff, list):
+        for rec in state_diff:
+            add_rec(rec)
+    return recs
+
+
+def _is_release_entries(entries):
+    """True when every entry is a full-speed, full-colour release."""
+    return bool(entries) and all(
+        e["rate"] == 1.0 and e["color"] == "full"
+        and not e["release_on_contact"] for e in entries)
+
+
+def _parse_entity_time(seg, src, stage, t0, t1, timed, add, unsupported):
+    """Validate one segment's entity_time; return normalized info or None.
+
+    Rules: entity unique, 'others' wildcard at most once; rate a number
+    >= 0 (rate=0 allowed here only, rate>1 acceleration allowed); color
+    full|desaturated; release_on_contact target declared in this
+    entity_time with rate 0.0 and contact start/end recorded in
+    state_diff inside the segment.  Every declared rate is recorded in
+    unsupported as quantized (exact per-entity rate does not reach the
+    model).
+    """
+    et = seg.get("entity_time")
+    if et is None:
+        return None
+    sev = "error" if stage == "execute" else "warning"
+    if not isinstance(et, list) or not et:
+        add("entity_time", False, "error",
+            f"{src}.entity_time must be a non-empty list of objects")
+        return {"entries": [], "invalid": True, "frozen": False,
+                "frozen_explicit": [], "others_frozen": False,
+                "entities": []}
+    entries, seen, invalid = [], set(), False
+    for j, raw in enumerate(et):
+        esrc = f"{src}.entity_time[{j}]"
+        if not isinstance(raw, dict):
+            add("entity_time", False, "error", f"{esrc} must be an object")
+            invalid = True
+            continue
+        entity = raw.get("entity")
+        if not isinstance(entity, str) or not entity.strip():
+            add("entity_time", False, "error",
+                f"{esrc}.entity is required (non-empty string)")
+            invalid = True
+            continue
+        entity = entity.strip()
+        if entity in seen:
+            add("entity_time_wildcard", False, "error",
+                f"{esrc}: duplicate entity {entity!r} (entities unique, "
+                "'others' wildcard at most once per segment)")
+            invalid = True
+            continue
+        seen.add(entity)
+        rate = raw.get("rate")
+        if not _is_number(rate) or float(rate) < 0:
+            add("entity_time_rate", False, "error",
+                f"{esrc}.rate must be a number >= 0 (got {rate!r}); "
+                "rate=0 is allowed only inside entity_time, negative is "
+                "blocked (rate>1.0 acceleration is allowed)")
+            invalid = True
+            continue
+        rate = float(rate)
+        color = raw.get("color")
+        if color not in _ENTITY_TIME_COLORS:
+            add("entity_time_color", False, "error",
+                f"{esrc}.color must be 'full' or 'desaturated' "
+                f"(got {color!r})")
+            invalid = True
+            continue
+        roc = raw.get("release_on_contact")
+        roc = roc.strip() if isinstance(roc, str) and roc.strip() else None
+        if "release_on_contact" in raw:
+            if roc is None:
+                add("entity_time_release_on_contact", False, "error",
+                    f"{esrc}.release_on_contact must be an entity name")
+                invalid = True
+            elif roc == entity:
+                add("entity_time_release_on_contact", False, "error",
+                    f"{esrc}.release_on_contact cannot point at itself")
+                invalid = True
+            elif rate != 0.0:
+                add("entity_time_release_on_contact", False, "error",
+                    f"{esrc}: release_on_contact entry must declare rate "
+                    "0.0 (it moves at 1.0 only while in contact)")
+                invalid = True
+        for k in sorted(set(raw) - _ENTITY_TIME_KEYS, key=str):
+            unsupported.append({
+                "source": f"{esrc}.{k}", "value": _jsonable(raw[k]),
+                "reason": "unknown entity_time field; no compile rule",
+                "loss": "dropped"})
+        entries.append({"entity": entity, "rate": rate, "color": color,
+                        "release_on_contact": roc, "index": j,
+                        "source": esrc})
+    # per-entity rate quantization loss (always recorded for declared rates)
+    for e in entries:
+        label, desc = _rate_band(e["rate"])
+        unsupported.append({
+            "source": f"{e['source']}.rate", "value": _jsonable(e["rate"]),
+            "reason": f"entity rate {e['rate']:g} quantized to band {label} "
+                      f"({desc}); the exact per-entity rate does not "
+                      "reach the model",
+            "loss": "quantized"})
+        if e["release_on_contact"]:
+            unsupported.append({
+                "source": f"{e['source']}.release_on_contact",
+                "value": e["release_on_contact"],
+                "reason": "contact gating compiled as a sentence; exact "
+                          "contact start/end seconds are not enforced "
+                          "by the model",
+                "loss": "partial"})
+    # release_on_contact target + state_diff contact window
+    names = {e["entity"] for e in entries if e["entity"] != "others"}
+    recs = _contact_records(seg.get("state_diff"))
+    for e in entries:
+        target = e["release_on_contact"]
+        if not target:
+            continue
+        ok_roc = True
+        if target not in names:
+            add("entity_time_release_on_contact", False, "error",
+                f"{e['source']}: release_on_contact target {target!r} is "
+                "not declared in this entity_time")
+            ok_roc = False
+        matches = [r for r in recs
+                   if r["entity"] == e["entity"] and r["with"] == target]
+        if not matches:
+            add("entity_time_release_on_contact", False, "error",
+                f"{e['source']}: state_diff must record the contact for "
+                f"{e['entity']!r} with {target!r} (contacts: [{{entity, "
+                "with, contact_start_s, contact_end_s}}])")
+            ok_roc = False
+        else:
+            rec = matches[0]
+            st, en = rec["start"], rec["end"]
+            if not (_is_number(st) and _is_number(en)) \
+                    or float(en) <= float(st):
+                add("entity_time_release_on_contact", False, "error",
+                    f"{e['source']}: contact_start_s/contact_end_s must be "
+                    f"numbers with start < end (got {st!r}, {en!r})")
+                ok_roc = False
+            elif timed and not (float(t0) - 1e-6 <= float(st)
+                                and float(en) <= float(t1) + 1e-6):
+                add("entity_time_release_on_contact", False, "error",
+                    f"{e['source']}: contact {st}-{en}s is outside the "
+                    f"segment {t0}-{t1}s")
+                ok_roc = False
+            elif ok_roc:
+                e["contact_start_s"] = float(st)
+                e["contact_end_s"] = float(en)
+        if ok_roc:
+            add("entity_time_release_on_contact", True, "error",
+                f"{e['source']} contact {e['contact_start_s']:g}–"
+                f"{e['contact_end_s']:g}s with {target}")
+    frozen_explicit = [e["entity"] for e in entries
+                       if e["entity"] != "others"
+                       and (e["rate"] == 0.0
+                            or e["color"] == "desaturated")]
+    others_frozen = any(e["entity"] == "others" and (
+        e["rate"] == 0.0 or e["color"] == "desaturated") for e in entries)
+    info = {"entries": entries, "invalid": invalid,
+            "frozen": bool(frozen_explicit or others_frozen),
+            "frozen_explicit": frozen_explicit,
+            "others_frozen": others_frozen,
+            "entities": [e["entity"] for e in entries]}
+    if entries and not invalid:
+        add("entity_time", True, sev, f"{src} {len(entries)} entities")
+    return info
+
+
+def _entity_time_fragments(info, label, seg, is_release):
+    """Prompt fragments for one entity_time segment (repeated per segment)."""
+    entries = info["entries"]
+    if not entries:
+        return []
+    seg_evidence = seg.get("evidence")
+    custom = ([str(x).strip() for x in seg_evidence
+               if isinstance(x, str) and x.strip()]
+              if isinstance(seg_evidence, list) else [])
+    frags = []
+    if is_release:
+        ev = custom or list(_RELEASE_EVIDENCE)
+        frags.append(f"{label} 모든 개체의 색이 원래대로 돌아오고, "
+                     + "; ".join(ev)
+                     + " (해제 순간, 동결 중 바뀐 배치가 한꺼번에 반영됨)")
+        return frags
+    movers = [e for e in entries if e["rate"] > 0
+              and e["color"] == "full" and not e["release_on_contact"]]
+    frozen_explicit = [e for e in entries
+                       if e["entity"] != "others"
+                       and (e["rate"] == 0.0
+                            or e["color"] == "desaturated")]
+    others_frozen = any(e["entity"] == "others" and (
+        e["rate"] == 0.0 or e["color"] == "desaturated") for e in entries)
+    if frozen_explicit or others_frozen:
+        evidence = custom or list(_TIME_STOP_EVIDENCE)
+        mover_names = [e["entity"] for e in movers]
+        mover_set = {e["entity"] for e in movers}
+        frozen_names = [e["entity"] for e in frozen_explicit
+                        if e["entity"] not in mover_set]
+        if mover_names and others_frozen:
+            head = (f"{', '.join(mover_names)}만 컬러로 움직이고 "
+                    "나머지는 회색으로 완전히 정지")
+        elif mover_names and frozen_names:
+            head = (f"{', '.join(mover_names)}만 컬러로 움직이고 "
+                    f"{', '.join(frozen_names)}는 회색으로 완전히 정지")
+        elif mover_names:
+            head = (f"{', '.join(mover_names)}만 컬러로 움직이고 "
+                    "나머지는 회색으로 완전히 정지")
+        elif others_frozen:
+            head = "모든 개체가 회색으로 완전히 정지"
+        else:
+            head = f"{', '.join(frozen_names)}는 회색으로 완전히 정지"
+        frag = f"{label} {head} — " + "; ".join(evidence)
+        notes = []
+        for m in movers:
+            if m["rate"] != 1.0:
+                word = "빠른" if m["rate"] > 1.0 else "느린"
+                notes.append(f"{m['entity']}은 일반보다 {word} "
+                             f"{m['rate']:g}× 속도로 움직임")
+        for e in entries:
+            if not e["release_on_contact"]:
+                continue
+            window = ""
+            if "contact_start_s" in e:
+                window = (f" ({e['contact_start_s']:g}–"
+                          f"{e['contact_end_s']:g}초)")
+            notes.append(
+                f"{e['entity']}은 {e['release_on_contact']}가 만지는 "
+                "동안에만 컬러로 움직이고, 손을 떼면 그 자리에서 다시 "
+                f"멈춰 회색으로 돌아감{window}")
+        if notes:
+            frag += ". " + ". ".join(notes)
+        frags.append(frag)
+        return frags
+    # no freeze: per-entity relative speed (rate > 1.0 acceleration ok)
+    rates = [e["rate"] for e in entries]
+    if all(r == 1.0 for r in rates):
+        if any(e["color"] != "full" for e in entries):
+            evidence = custom or ["색이 원래대로 유지됨"]
+            frags.append(f"{label} 모든 개체가 움직이며 색 유지 — "
+                         + "; ".join(evidence))
+        return frags
+    distinct = sorted(set(rates))
+    ev = custom or list(_SPEED_EVIDENCE)
+    if len(distinct) == 1:
+        r = distinct[0]
+        word = "빠른" if r > 1.0 else "느린"
+        frags.append(f"{label} 모든 개체가 일반보다 {word} {r:g}× 속도로 "
+                     f"움직임 — " + "; ".join(ev))
+        return frags
+    fast_r, slow_r = distinct[-1], distinct[0]
+    fast_names = [e["entity"] for e in entries if e["rate"] == fast_r]
+    slow_names = [e["entity"] for e in entries if e["rate"] == slow_r]
+    if len(distinct) == 2:
+        head = (f"{', '.join(fast_names)}은 {_rate_word(fast_r)} "
+                f"{fast_r:g}× 전투 속도로 움직이고, "
+                f"{', '.join(slow_names)}은 눈에 띄게 느린 "
+                f"{slow_r:g}× 속도로 반응함")
+    else:
+        parts = [f"{e['entity']}은 {_rate_word(e['rate'])} {e['rate']:g}× 속도"
+                 for e in entries]
+        head = ", ".join(parts) + "로 움직임(개체마다 시간율이 다름)"
+    frags.append(f"{label} {head} — " + "; ".join(ev))
+    return frags
+
 
 def timeline_compile(spec):
     """Compile a timeline-spec dict three ways + lint.
 
     Input: {trace_id?, stage: explore|execute, segments: [{t_start, t_end,
     subject, scene, motion, spatial, camera{angle,height_m,lens_mm,
-    focus_m,move}, speed_ramp[{t,rate}], transition, axis_cross?,
+    focus_m,move}, speed_ramp[{t,rate}], entity_time[{entity, rate,
+    color, release_on_contact?}], evidence?, transition, axis_cross?,
     state_diff?, subtitle?}]}. explore stage: missing axes are warnings;
     execute stage: errors. Returns timeline-compile/1 dict.
+
+    entity_time (per-segment, 2026-12-19): rate=0.0 allowed only here
+    (global speed_ramp keeps rate>0); rate >= 0, rate > 1.0 allowed for
+    per-entity acceleration; 'others' wildcard; color full|desaturated;
+    release_on_contact moves at 1.0 only while in contact (contact
+    start/end recorded in state_diff); a frozen segment must be followed
+    by a release segment boundary (every entity rate 1.0, color full).
+    Abstract "시간정지" wording alone is linted; compiled prompt uses
+    "X만 컬러로 움직이고 나머지는 회색으로 완전히 정지" + physical
+    evidence. Every entity rate is recorded as a quantized loss.
     """
     if not isinstance(spec, dict):
         raise TypeError("timeline spec must be a dict")
@@ -842,10 +1210,13 @@ def timeline_compile(spec):
         add("segments", False, "error", "segments must be a non-empty list")
         segs = []
     prev_end = None
+    et_infos = {}
+    prev_et_info = None
     for i, seg in enumerate(segs):
         src = f"timeline.segments[{i}]"
         if not isinstance(seg, dict):
             add("segment", False, "error", f"{src} must be an object")
+            prev_et_info = None
             continue
         t0, t1 = seg.get("t_start"), seg.get("t_end")
         timed = _is_number(t0) and _is_number(t1) and t1 > t0
@@ -891,6 +1262,18 @@ def timeline_compile(spec):
                      and _is_number(r.get("rate")) and r["rate"] > 0
                      for r in ramp) and                 [r["t"] for r in ramp] == sorted(r["t"] for r in ramp)
             add("speed_ramp", bool(ok), "error", f"{src}.speed_ramp")
+        et_info = _parse_entity_time(seg, src, stage, t0, t1, timed, add,
+                                     unsupported)
+        et_infos[i] = et_info
+        for axis in ("subject", "scene", "motion", "spatial"):
+            if any(w in str(seg.get(axis, "")).lower()
+                   for w in _TIME_STOP_WORDS):
+                add("abstract_time_stop", False,
+                    "error" if stage == "execute" else "warning",
+                    f"{src}.{axis} uses abstract time-stop wording; declare "
+                    "entity_time and translate to physical evidence "
+                    "(공중 물방울 고정, 머리카락·옷자락 정지, 표정 유지)")
+                break
         if timed:
             label = f"[{t0}–{t1}초]"
             parts = [str(seg[a]) for a in ("subject", "scene", "motion",
@@ -899,15 +1282,87 @@ def timeline_compile(spec):
                 parts.append(f"카메라 {camera['move']}")
             if parts:
                 fragments.append(label + " " + ", ".join(parts))
+            if et_info is not None and et_info["entries"]:
+                is_release = bool(prev_et_info and prev_et_info.get("frozen")
+                                  and _is_release_entries(et_info["entries"]))
+                for efrag in _entity_time_fragments(et_info, label, seg,
+                                                    is_release):
+                    fragments.append(efrag)
             events.append({"t_start": t0, "t_end": t1,
                            "subtitle": seg.get("subtitle"),
                            "transition": trans,
                            "speed_ramp": _jsonable(ramp),
+                           "entity_time": _jsonable(seg.get("entity_time")),
                            "state_diff": _jsonable(seg.get("state_diff"))})
+            check_items = ["5축 유지", "축선", "상태 diff", "전환 종류"]
+            if et_info is not None:
+                check_items.append("개체별 시간율(entity_time)")
+                if et_info.get("frozen"):
+                    check_items += ["동결 개체 미동(프레임 차분)",
+                                    "주인공만 컬러(채도 분리)",
+                                    "접촉 물건만 이동",
+                                    "해제 첫 프레임 연속성"]
             checklist.append({"segment": i, "t_start": t0, "t_end": t1,
-                              "check": ["5축 유지", "축선", "상태 diff",
-                                        "전환 종류"],
+                              "check": check_items,
                               "human_eye": True})
+        prev_et_info = et_info
+
+    # entity_time release boundary: a frozen segment must be followed by a
+    # release segment declaring every entity rate 1.0, color full at the
+    # frozen segment's t_end boundary.
+    for i in range(len(segs)):
+        info = et_infos.get(i)
+        if not info or not info.get("frozen"):
+            continue
+        src = f"timeline.segments[{i}]"
+        nxt_seg = segs[i + 1] if i + 1 < len(segs) else None
+        nxt = et_infos.get(i + 1)
+        if not isinstance(nxt_seg, dict) or nxt is None or not nxt["entries"]:
+            add("entity_time_release", False, "error",
+                f"{src}.entity_time freezes entities but the next segment "
+                "declares no release entity_time (all entities rate 1.0, "
+                "color full at the segment boundary)")
+            continue
+        problems = []
+        entries_n = nxt["entries"]
+        t1f = segs[i].get("t_end")
+        t0n = nxt_seg.get("t_start")
+        if _is_number(t1f) and _is_number(t0n) \
+                and abs(float(t0n) - float(t1f)) > 1e-6:
+            problems.append(
+                f"release segment must start at the frozen segment boundary "
+                f"t_end={t1f} (got t_start={t0n})")
+        not_released = [e["entity"] for e in entries_n
+                        if not (e["rate"] == 1.0
+                                and e["color"] == "full"
+                                and not e["release_on_contact"])]
+        if not_released:
+            problems.append(
+                "release segment must declare rate 1.0, color full for "
+                f"every entity (not released: {not_released})")
+        explicit_release = {e["entity"] for e in entries_n
+                            if e["rate"] == 1.0
+                            and e["color"] == "full"
+                            and not e["release_on_contact"]}
+        has_others_release = "others" in explicit_release
+        if info["others_frozen"] and not has_others_release:
+            problems.append(
+                "'others' wildcard was frozen; release segment must declare "
+                "others at rate 1.0, color full")
+        need = set(info["entities"]) - {"others"}
+        missing = [n for n in sorted(need)
+                   if n not in explicit_release and not has_others_release]
+        if missing:
+            problems.append(
+                f"release segment does not restore {missing} (declare them "
+                "or 'others' at rate 1.0, color full)")
+        if problems:
+            add("entity_time_release", False, "error",
+                f"{src}: " + "; ".join(problems))
+        else:
+            add("entity_time_release", True, "error",
+                f"{src} released at t_end={t1f}s")
+
     errors = [x for x in lint if not x["ok"] and x["severity"] == "error"]
     out = {"schema": "timeline-compile/1", "stage": stage,
            "passed": not errors, "lint": lint,

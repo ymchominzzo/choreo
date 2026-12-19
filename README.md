@@ -582,6 +582,52 @@ directingskill timeline-spec(5축·키프레임·램프·전환) 소비. 세 갈
 선언·손실 기록까지가 천장, 모델 준수 보장 없음. 평면 프리미티브로
 DSL 인과 층을 대체하지 않는다.
 
+### 개체별 시간율 entity_time (2026-12-19)
+
+명세 원문 `docs/time-stop-spec-20261219.md`(“시간정지 연출 — 우리 파이프라인
+적용 명세”)의 어휘를 `timeline_compile`에 구현. 구간마다
+`entity_time: [{entity, rate, color, release_on_contact?}]`를 선언한다.
+
+- **린트**: `rate`는 0 이상 실수 — `rate=0.0`은 `entity_time` 안에서만 허용하고
+  전역 `speed_ramp`의 `rate<=0`은 기존대로 린트 오류(`speed_ramp`). `rate<0` 차단
+  (`entity_time_rate`), **`rate>1.0` 허용**(개체별 가속·상대 배속 차이, 예: 전투신
+  주인공 1.5·적 0.8~1.0 — 오류 아님). `color`는 `full|desaturated`
+  (`entity_time_color`), `others` 와일드카드 구간당 1회·중복 금지
+  (`entity_time_wildcard`). `release_on_contact`는 같은 `entity_time`의 선언 개체를
+  가리키고 해당 항목 `rate=0.0` 필요, `state_diff.contacts`의
+  `contact_start_s`/`contact_end_s`(또는 `start_s`/`end_s`)가 구간 안에서
+  `start<end`여야 한다(`entity_time_release_on_contact`).
+- **해제 경계**(`entity_time_release`): 동결 구간(rate 0 또는 desaturated) 다음 구간은
+  동결 구간 `t_end`에서 시작하며 전 개체 `rate: 1.0, color: full` 복귀를 한 구간
+  경계에서 선언해야 한다. 동결 구간에 `others`가 있었으면 해제 구간에도 `others`
+  복귀가 있어야 한다. 동결 구간이 마지막이면 오류.
+- **추상어 금지**(`abstract_time_stop`): 구간 5축 문장에 “시간정지”·“시간 정지”·
+  “time stop” 같은 추상어만 쓰면 오류(explore는 warning). 물리 증거(공중 물방울
+  고정·머리카락·옷자락 정지·표정 유지)로 번역한다.
+- **프롬프트 조각**: 동결 구간마다 “X만 컬러로 움직이고 나머지는 회색으로 완전히
+  정지 — 공중에 떠 있던 물방울이 그대로 멈춰 있음; 머리카락과 옷자락이 흔들리지
+  않고 멈춰 있음; 입을 벌린 표정이 그대로 유지됨.”을 반복 선언한다. 구간 선택
+  `evidence` 목록으로 기본 물리 증거를 대신할 수 있다. `release_on_contact`는
+  “cup은 protagonist가 만지는 동안에만 컬러로 움직이고, 손을 떼면 그 자리에서 다시
+  멈춰 회색으로 돌아감 (접촉 3.2–6.4초)”로 컴파일. 해제 구간은 “모든 개체의 색이
+  원래대로 돌아오고, 멈춰 있던 물방울·옷자락·사람들이 원래 속도로 한꺼번에 다시
+  움직이기 시작함”.
+- **상대 배속(가속) 컴파일**: 동결이 아니고 `rate`가 다른 구간은 물리 동작 증거로
+  번역한다 — 예: “protagonist은 빠른 1.5× 전투 속도로 움직이고, others은 눈에 띄게
+  느린 0.8× 속도로 반응함 — 빠른 개체의 팔다리 궤적에는 잔상이 길게 끌림; 느린
+  개체는 같은 동작을 여러 프레임에 걸쳐 천천히 이어 감; 두 개체가 만나는 순간 빠른
+  쪽이 먼저 도달함.” 동일 rate(예: 전원 1.5)도 “모든 개체가 일반보다 빠른 1.5×
+  속도로 움직임”으로 컴파일한다.
+- **손실 기록**: 개체별 `rate` 수치는 모델에 직접 못 가므로 항목마다
+  `unsupported`에 `loss: "quantized"`로 원값·구간(0.0 / 0.0-0.5 / 0.5-1.0 / 1.0 /
+  1.0-1.5 / 1.5+)을 남긴다. `release_on_contact` 접촉 시각은 문장으로만 전달되므로
+  `loss: "partial"`. 알 수 없는 `entity_time` 필드는 `dropped`.
+- **타임라인 JSON·체크리스트**: 이벤트에 `entity_time` 원본을 싣고, 동결 구간
+  체크리스트에 “개체별 시간율(entity_time)·동결 개체 미동(프레임 차분)·주인공만
+  컬러(채도 분리)·접촉 물건만 이동·해제 첫 프레임 연속성”을 추가한다.
+- **테스트**: `test_prompt_compile.py`의 `test_entity_time_*` 그룹(동결 컴파일·
+  린트 규칙·가속/상대 배속·양자화 손실).
+
 ## 벡터 층 엔진 (vector_layers.py, 2026-12-19)
 
 설계 문서 `docs/vector-layer-design-20261219.md`(\"스타일·배경·카메라 벡터 층 설계\")의

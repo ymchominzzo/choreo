@@ -197,6 +197,193 @@ def test_timeline():
     assert r2["timeline_compile"]["passed"] and r2["prompt_fragments"]
 
 
+def _et_seg(a, b, motion="걸음", **kw):
+    seg = {"t_start": a, "t_end": b, "subject": "카페", "scene": "아침 카페",
+           "motion": motion, "spatial": "화면 중앙",
+           "camera": {"lens_mm": 35, "move": "각도 고정"},
+           "transition": "hard_cut"}
+    seg.update(kw)
+    return seg
+
+
+def _freeze_timeline():
+    return {"stage": "execute", "segments": [
+        _et_seg(0, 2, "컵이 테이블에서 떨어지기 시작"),
+        _et_seg(2, 8, "protagonist가 걸어 컵을 잡아 올림", entity_time=[
+            {"entity": "protagonist", "rate": 1.0, "color": "full"},
+            {"entity": "others", "rate": 0.0, "color": "desaturated"},
+            {"entity": "cup", "rate": 0.0, "color": "desaturated",
+             "release_on_contact": "protagonist"}],
+            state_diff={"contacts": [{
+                "entity": "cup", "with": "protagonist",
+                "contact_start_s": 3.2, "contact_end_s": 6.4}]}),
+        _et_seg(8, 10, "사람들이 평소처럼 움직임", entity_time=[
+            {"entity": "others", "rate": 1.0, "color": "full"}]),
+    ]}
+
+
+def test_entity_time_freeze():
+    spec = _freeze_timeline()
+    r = timeline_compile(spec)
+    assert r["passed"], r["errors"]
+    text = "\n".join(r["prompt_fragments"])
+    assert "protagonist만 컬러로 움직이고 나머지는 회색으로 완전히 정지" in text
+    assert "공중에 떠 있던 물방울이 그대로 멈춰 있음" in text
+    assert "머리카락과 옷자락이 흔들리지 않고 멈춰 있음" in text
+    assert "입을 벌린 표정이 그대로 유지됨" in text
+    assert "cup은 protagonist가 만지는 동안에만 컬러로 움직이고" in text
+    assert "(3.2–6.4초)" in text
+    assert "모든 개체의 색이 원래대로 돌아오고" in text
+    # every entity rate recorded as quantized loss (3 freeze + 1 release)
+    q = [u for u in r["unsupported"] if u["loss"] == "quantized"
+         and ".entity_time[" in u["source"]]
+    assert len(q) == 4, q
+    assert any(u["source"] == "timeline.segments[1].entity_time[0].rate"
+               and u["value"] == 1.0 and "1.0" in u["reason"] for u in q)
+    assert any(u["source"] == "timeline.segments[1].entity_time[1].rate"
+               and u["value"] == 0.0 and "0.0" in u["reason"] for u in q)
+    assert losses(r, "timeline.segments[1].entity_time[2].release_on_contact",
+                  "partial")
+    ev = r["timeline_json"]["events"][1]
+    assert ev["entity_time"][1]["entity"] == "others"
+    checks = r["checklist"][1]["check"]
+    assert "개체별 시간율(entity_time)" in checks
+    assert "동결 개체 미동(프레임 차분)" in checks
+    assert "해제 첫 프레임 연속성" in checks
+    # compile_prompt carries the entity_time fragments + losses
+    cp = compile_prompt({"timeline": spec})
+    assert "protagonist만 컬러로 움직이고" in frags(cp)
+    assert any(u["loss"] == "quantized" and ".entity_time[" in u["source"]
+               for u in cp["unsupported"])
+    # segment evidence overrides the default physical evidence table
+    spec2 = _freeze_timeline()
+    spec2["segments"][1]["evidence"] = ["컵에서 튄 물방울이 공중에 그대로 멈춰 있음"]
+    r2 = timeline_compile(spec2)
+    text2 = "\n".join(r2["prompt_fragments"])
+    assert "물방울이 공중에 그대로 멈춰 있음" in text2
+    assert "입을 벌린 표정" not in text2
+
+
+def test_entity_time_lint_rules():
+    # rate < 0 blocked; speed_ramp rate <= 0 stays a lint error
+    bad = _freeze_timeline()
+    bad["segments"][1]["entity_time"][0]["rate"] = -0.5
+    r = timeline_compile(bad)
+    assert not r["passed"]
+    assert "entity_time_rate" in {e["rule"] for e in r["errors"]}
+    ramp = {"stage": "execute", "segments": [
+        _et_seg(0, 2, "걸음", speed_ramp=[{"t": 0, "rate": 0}])]}
+    assert "speed_ramp" in {e["rule"] for e in timeline_compile(ramp)["errors"]}
+    # duplicate entity / second 'others' wildcard
+    dup = _freeze_timeline()
+    dup["segments"][1]["entity_time"].append(
+        {"entity": "others", "rate": 0.0, "color": "desaturated"})
+    assert "entity_time_wildcard" in {
+        e["rule"] for e in timeline_compile(dup)["errors"]}
+    # bad colour
+    col = _freeze_timeline()
+    col["segments"][1]["entity_time"][0]["color"] = "sepia"
+    assert "entity_time_color" in {
+        e["rule"] for e in timeline_compile(col)["errors"]}
+    # release_on_contact: rate must be 0; target declared; state_diff window
+    roc = _freeze_timeline()
+    roc["segments"][1]["entity_time"][2]["rate"] = 1.0
+    assert "entity_time_release_on_contact" in {
+        e["rule"] for e in timeline_compile(roc)["errors"]}
+    roc = _freeze_timeline()
+    roc["segments"][1]["entity_time"][2]["release_on_contact"] = "ghost"
+    assert "entity_time_release_on_contact" in {
+        e["rule"] for e in timeline_compile(roc)["errors"]}
+    roc = _freeze_timeline()
+    roc["segments"][1].pop("state_diff")
+    assert "entity_time_release_on_contact" in {
+        e["rule"] for e in timeline_compile(roc)["errors"]}
+    roc = _freeze_timeline()
+    roc["segments"][1]["state_diff"]["contacts"][0]["contact_end_s"] = 12
+    assert "entity_time_release_on_contact" in {
+        e["rule"] for e in timeline_compile(roc)["errors"]}
+    roc = _freeze_timeline()
+    roc["segments"][1]["state_diff"]["contacts"][0]["contact_end_s"] = 2.0
+    assert "entity_time_release_on_contact" in {
+        e["rule"] for e in timeline_compile(roc)["errors"]}
+    # frozen last segment -> missing release boundary
+    nore = _freeze_timeline()
+    nore["segments"] = nore["segments"][:2]
+    assert "entity_time_release" in {
+        e["rule"] for e in timeline_compile(nore)["errors"]}
+    # release must cover entities frozen through 'others'
+    part = _freeze_timeline()
+    part["segments"][2]["entity_time"] = [
+        {"entity": "protagonist", "rate": 1.0, "color": "full"}]
+    assert "entity_time_release" in {
+        e["rule"] for e in timeline_compile(part)["errors"]}
+    # release boundary must be contiguous (t_start == frozen t_end)
+    gap = _freeze_timeline()
+    gap["segments"][2]["t_start"] = 8.5
+    assert "entity_time_release" in {
+        e["rule"] for e in timeline_compile(gap)["errors"]}
+    # release segment entry not rate 1.0 / full
+    nr = _freeze_timeline()
+    nr["segments"][2]["entity_time"].append(
+        {"entity": "chair", "rate": 0.5, "color": "full"})
+    assert "entity_time_release" in {
+        e["rule"] for e in timeline_compile(nr)["errors"]}
+    # abstract "시간정지" alone: execute error, explore warning
+    ab = {"stage": "execute", "segments": [_et_seg(0, 2, "시간정지")]}
+    assert "abstract_time_stop" in {
+        e["rule"] for e in timeline_compile(ab)["errors"]}
+    ab2 = {"stage": "explore", "segments": [_et_seg(0, 2, "시간 정지 상태")]}
+    r2 = timeline_compile(ab2)
+    assert r2["passed"]
+    assert "abstract_time_stop" in {x["rule"] for x in r2["warnings"]}
+    # unknown entity_time field is a dropped loss, not an error
+    unk = _freeze_timeline()
+    unk["segments"][1]["entity_time"][0]["glow"] = True
+    ru = timeline_compile(unk)
+    assert ru["passed"]
+    assert losses(ru, "timeline.segments[1].entity_time[0].glow", "dropped")
+
+
+def test_entity_time_speed():
+    spec = {"stage": "execute", "segments": [
+        _et_seg(0, 4, "protagonist가 적 무리 사이로 돌진", entity_time=[
+            {"entity": "protagonist", "rate": 1.5, "color": "full"},
+            {"entity": "others", "rate": 0.8, "color": "full"}])]}
+    r = timeline_compile(spec)
+    assert r["passed"], r["errors"]  # rate > 1.0 is allowed, no error
+    text = "\n".join(r["prompt_fragments"])
+    assert "1.5×" in text and "0.8×" in text
+    assert "빠른" in text and "느린" in text
+    assert "잔상" in text and "여러 프레임에 걸쳐 천천히" in text
+    q = [u for u in r["unsupported"] if u["loss"] == "quantized"
+         and ".entity_time[" in u["source"]]
+    assert len(q) == 2, q
+    assert any(u["value"] == 1.5 and "1.0-1.5" in u["reason"] for u in q)
+    assert any(u["value"] == 0.8 and "0.5-1.0" in u["reason"] for u in q)
+    # very fast (>1.5) uniform rate: compiled, quantized 1.5+ band
+    fast = {"stage": "execute", "segments": [
+        _et_seg(0, 3, "전원 질주", entity_time=[
+            {"entity": "protagonist", "rate": 2.0, "color": "full"},
+            {"entity": "others", "rate": 2.0, "color": "full"}])]}
+    rf = timeline_compile(fast)
+    assert rf["passed"], rf["errors"]
+    assert "모든 개체가 일반보다 빠른 2× 속도로 움직임" in "\n".join(
+        rf["prompt_fragments"])
+    assert any("1.5+" in u["reason"] for u in rf["unsupported"]
+               if u["loss"] == "quantized")
+    assert not any(e["rule"] == "entity_time_release"
+                   for e in rf["errors"])
+    # equal rate 1.0 full: no relative-speed sentence
+    normal = {"stage": "execute", "segments": [
+        _et_seg(0, 3, "평소처럼 걷기", entity_time=[
+            {"entity": "protagonist", "rate": 1.0, "color": "full"},
+            {"entity": "others", "rate": 1.0, "color": "full"}])]}
+    rn = timeline_compile(normal)
+    assert rn["passed"]
+    assert not any("컬러로 움직이고" in f or "×" in f
+                   for f in rn["prompt_fragments"])
+
+
 if __name__ == "__main__":
     test_character_weights()
     test_facs()
@@ -206,4 +393,7 @@ if __name__ == "__main__":
     test_trace_unknown_and_determinism()
     test_performance()
     test_timeline()
-    print("test_prompt_compile: PASS (8 groups)")
+    test_entity_time_freeze()
+    test_entity_time_lint_rules()
+    test_entity_time_speed()
+    print("test_prompt_compile: PASS (11 groups)")
