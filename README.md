@@ -629,6 +629,31 @@ DSL 인과 층을 대체하지 않는다.
 - **테스트**: `test_prompt_compile.py`의 `test_entity_time_*` 그룹(동결 컴파일·
   린트 규칙·가속/상대 배속·양자화 손실).
 
+### 유효 비트 트림 메타데이터 recommended_beat_window (2026-12-20)
+
+레퍼런스 영상 4편 분석의 하네스 원칙 1(8초 통짜를 잇지 않고 1.5~3.5초 유효 비트만
+트림해 후편집)을 `timeline_compile`에 구현. 시간이 있는 모든 구간에
+`recommended_beat_window` 메타데이터를 산출한다.
+
+- **선언**: 구간에 `beat_window: [start_s, end_s]`(또는 `{start_s, end_s}`)를 두면
+  그대로 쓰고 `source: "declared"`. 좌표는 구간 `t_start`–`t_end`와 같은 시간축이며
+  구간 안에 있어야 한다. 린트: 형식(`beat_window_format`), 범위(`beat_window_range`),
+  구간 밖(`beat_window_bounds`), 길이(`beat_window_length` — 0.5~8.0초 하드 오류,
+  1.0~4.0초 권장 밴드 밖은 warning; 이상 구간 1.5~3.5초).
+- **자동 산출** (선언 없을 때): 기본 길이 `2.5초`(권장 밴드 중앙)로 핵심 액션 기준점에
+  맞춘다. 기준점 우선순위: ① `state_diff.contacts` 접촉 창 중앙, ② `blocking.movements`
+  중 이 구간에 드는 것(구간·타임라인 레벨)의 중앙, ③ `speed_ramp`에서 가장 느린
+  지점(슬로우 임팩트), ④ 구간 중앙. 창은 구간 안으로 클램프하고, 1.5초 미만 구간은
+  구간 전체를 비트로 삼는다(`clamped_to_short_segment: true`).
+- **노출**: `timeline_json.events[].recommended_beat_window`와 최상위
+  `recommended_beat_windows: [{segment, t_start, t_end, start_s, end_s, duration_s,
+  clip_start_s, clip_end_s, source, anchor_s, anchor_source, in_recommended_band}]`.
+  `clip_start_s`/`clip_end_s`는 구간(클립) 시작 기준 상대 시각이라 film-pipeline-mcp
+  `post_edit_concat`의 `[start_s, end_s]` 트림에 그대로 넘긴다. 체크리스트에는
+  “후편집 유효 비트 트림(1.5~3.5초)”이 추가된다.
+- **테스트**: `test_prompt_compile.py` `test_beat_window()` (접촉·램프·블로킹·중앙
+  기준점, 경계 클램프, 짧은 구간, 선언·딕셔너리 형식, 오류/경고 5종).
+
 ## 벡터 층 엔진 (vector_layers.py, 2026-12-19)
 
 설계 문서 `docs/vector-layer-design-20261219.md`(\"스타일·배경·카메라 벡터 층 설계\")의

@@ -384,6 +384,110 @@ def test_entity_time_speed():
                    for f in rn["prompt_fragments"])
 
 
+def test_beat_window():
+    # 1) derived from a state_diff contact window (2.5 s default, centred)
+    seg = _et_seg(0, 8, "주먹을 뻗어 맞힘", state_diff={"contacts": [{
+        "entity": "fist", "with": "zombie",
+        "contact_start_s": 2.5, "contact_end_s": 4.0}]})
+    r = timeline_compile({"stage": "execute", "segments": [seg]})
+    assert r["passed"], r["errors"]
+    bws = r["recommended_beat_windows"]
+    assert len(bws) == 1 and bws[0]["segment"] == 0
+    bw = bws[0]
+    assert bw["source"] == "derived" and bw["anchor_source"] == "state_diff.contacts[0]"
+    assert bw["anchor_s"] == 3.25 and bw["start_s"] == 2.0 and bw["end_s"] == 4.5
+    assert bw["duration_s"] == 2.5 and bw["in_recommended_band"]
+    assert bw["clip_start_s"] == 2.0 and bw["clip_end_s"] == 4.5
+    ev_bw = r["timeline_json"]["events"][0]["recommended_beat_window"]
+    for key in ("start_s", "end_s", "duration_s", "clip_start_s",
+                "clip_end_s", "source", "anchor_s", "anchor_source",
+                "in_recommended_band"):
+        assert ev_bw[key] == bw[key], key
+    assert any("비트 트림" in c for c in r["checklist"][0]["check"])
+    # window stays inside the clip when the anchor is near the end
+    seg_end = _et_seg(0, 8, "마무리 타격", state_diff={"contacts": [{
+        "entity": "fist", "with": "zombie",
+        "contact_start_s": 7.5, "contact_end_s": 8.0}]})
+    bw_end = timeline_compile(
+        {"stage": "execute", "segments": [seg_end]})["recommended_beat_windows"][0]
+    assert bw_end["start_s"] == 5.5 and bw_end["end_s"] == 8.0
+
+    # 2) derived from speed_ramp (slow-motion impact) and segment centre
+    seg_ramp = _et_seg(8, 16, "슬로우 임팩트", speed_ramp=[
+        {"t": 8, "rate": 1}, {"t": 12.5, "rate": 0.4}])
+    r_ramp = timeline_compile({"stage": "execute", "segments": [seg_ramp]})
+    assert r_ramp["passed"], r_ramp["errors"]
+    bw_ramp = r_ramp["recommended_beat_windows"][0]
+    assert bw_ramp["anchor_source"] == "speed_ramp[1].t"
+    assert bw_ramp["anchor_s"] == 12.5
+    assert bw_ramp["start_s"] == 11.25 and bw_ramp["end_s"] == 13.75
+    assert bw_ramp["clip_start_s"] == 3.25 and bw_ramp["clip_end_s"] == 5.75
+    seg_plain = _et_seg(0, 4, "걷기")
+    bw_plain = timeline_compile(
+        {"stage": "execute", "segments": [seg_plain]})["recommended_beat_windows"][0]
+    assert bw_plain["anchor_source"] == "segment_center"
+    assert bw_plain["start_s"] == 0.75 and bw_plain["end_s"] == 3.25
+    # short segment (< 1.5 s): the whole segment is the beat
+    seg_short = _et_seg(0, 1.0, "짧은 컷")
+    r_short = timeline_compile({"stage": "execute", "segments": [seg_short]})
+    assert r_short["passed"], r_short["errors"]
+    bw_short = r_short["recommended_beat_windows"][0]
+    assert bw_short["start_s"] == 0 and bw_short["end_s"] == 1.0
+    assert bw_short["clamped_to_short_segment"] is True
+    assert bw_short["in_recommended_band"] is False
+
+    # 3) timeline-level blocking movement anchors the window
+    seg_mv = _et_seg(0, 8, "수진이 앞으로 파고든다")
+    r_mv = timeline_compile({"stage": "execute", "segments": [seg_mv],
+                             "blocking": {"movements": [{
+                                 "actor": "sujin", "kind": "lane_change",
+                                 "from": "right", "to": "center",
+                                 "t_start": 2.6, "t_end": 4.0,
+                                 "path": "behind taeho"}]}})
+    bw_mv = r_mv["recommended_beat_windows"][0]
+    assert bw_mv["anchor_source"] == "blocking.movements[0]"
+    assert bw_mv["anchor_s"] == 3.3
+    assert bw_mv["start_s"] == 2.05 and bw_mv["end_s"] == 4.55
+
+    # 4) declared beat_window honoured; recommended band 1.5-3.5 s
+    seg_decl = _et_seg(0, 8, "칼을 휘둘러 베기", beat_window=[2.0, 4.8])
+    r_decl = timeline_compile({"stage": "execute", "segments": [seg_decl]})
+    assert r_decl["passed"], r_decl["errors"]
+    bw_decl = r_decl["recommended_beat_windows"][0]
+    assert bw_decl["source"] == "declared"
+    assert bw_decl["start_s"] == 2.0 and bw_decl["end_s"] == 4.8
+    assert bw_decl["duration_s"] == 2.8 and bw_decl["in_recommended_band"]
+    # dict form accepted too
+    seg_dict = _et_seg(8, 16, "칼을 휘둘러 베기",
+                       beat_window={"start_s": 10.0, "end_s": 12.5})
+    r_dict = timeline_compile({"stage": "execute", "segments": [seg_dict]})
+    assert r_dict["passed"], r_dict["errors"]
+    bw_dict = r_dict["recommended_beat_windows"][0]
+    assert bw_dict["clip_start_s"] == 2.0 and bw_dict["clip_end_s"] == 4.5
+
+    # 5) invalid declarations are linted
+    def rules_of(seg_bad):
+        res = timeline_compile({"stage": "execute", "segments": [seg_bad]})
+        return res, {e["rule"] for e in res["errors"]}, {
+            x["rule"] for x in res["warnings"]}
+    res, errs, warns = rules_of(_et_seg(0, 8, "베기", beat_window="2-4"))
+    assert "beat_window_format" in errs and not res["passed"]
+    assert res["recommended_beat_windows"] == []
+    res, errs, warns = rules_of(_et_seg(0, 8, "베기", beat_window=[4, 2]))
+    assert "beat_window_range" in errs and not res["passed"]
+    res, errs, warns = rules_of(_et_seg(0, 8, "베기", beat_window=[6, 9]))
+    assert "beat_window_bounds" in errs and not res["passed"]
+    res, errs, warns = rules_of(_et_seg(0, 8, "베기", beat_window=[2, 2.4]))
+    assert "beat_window_length" in errs and not res["passed"]
+    res, errs, warns = rules_of(_et_seg(0, 8, "베기", beat_window=[1, 5.5]))
+    assert res["passed"], res["errors"]  # 4.5 s outside 1.0-4.0 -> warning only
+    assert "beat_window_length" in warns
+    assert res["recommended_beat_windows"][0]["in_recommended_band"] is False
+    # declaration survives compile_prompt(spec['timeline'])
+    cp = compile_prompt({"timeline": {"stage": "execute", "segments": [seg_decl]}})
+    assert cp["timeline_compile"]["recommended_beat_windows"][0]["start_s"] == 2.0
+
+
 if __name__ == "__main__":
     test_character_weights()
     test_facs()
@@ -396,4 +500,5 @@ if __name__ == "__main__":
     test_entity_time_freeze()
     test_entity_time_lint_rules()
     test_entity_time_speed()
-    print("test_prompt_compile: PASS (11 groups)")
+    test_beat_window()
+    print("test_prompt_compile: PASS (12 groups)")

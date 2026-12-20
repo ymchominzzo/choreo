@@ -1173,6 +1173,171 @@ def _entity_time_fragments(info, label, seg, is_release):
     return frags
 
 
+# --- beat trim metadata (2026-12-20, harness principle 1) ----------------
+# 4-reference-video analysis: do not stitch raw 8 s Flow clips; trim the
+# effective beat (1.5-3.5 s) and assemble in post-edit.  Lengths are
+# ASSUMED starting values, shared with Canvaslint beat_window rules.
+BEAT_WINDOW_RECOMMENDED = (1.5, 3.5)
+BEAT_WINDOW_WARN_BAND = (1.0, 4.0)
+BEAT_WINDOW_HARD_BAND = (0.5, 8.0)
+BEAT_WINDOW_DEFAULT_LEN = 2.5
+
+
+def _bw_num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _validate_beat_window(raw, t0, t1, src):
+    """Validate a declared segment ``beat_window``.
+
+    Returns ``(start, end, meta, issues)`` where issues are
+    ``(rule, severity, detail)`` tuples (rule = beat_window_*).
+    """
+    issues = []
+    start = end = None
+    if isinstance(raw, dict):
+        start = _bw_num(raw.get("start_s", raw.get("start")))
+        end = _bw_num(raw.get("end_s", raw.get("end")))
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        start, end = _bw_num(raw[0]), _bw_num(raw[1])
+    if start is None or end is None:
+        issues.append(("beat_window_format", "error",
+                       f"{src}.beat_window must be [start_s, end_s] or "
+                       "{start_s, end_s} with finite numbers"))
+        return None, None, None, issues
+    if start < 0 or end <= start:
+        issues.append(("beat_window_range", "error",
+                       f"{src}.beat_window [{start:g}, {end:g}] needs "
+                       "0 <= start_s < end_s"))
+        return None, None, None, issues
+    eps = 1e-6
+    if start < t0 - eps or end > t1 + eps:
+        issues.append(("beat_window_bounds", "error",
+                       f"{src}.beat_window [{start:g}, {end:g}] must sit "
+                       f"inside the segment {t0}-{t1}s"))
+        return None, None, None, issues
+    dur = end - start
+    if dur < BEAT_WINDOW_HARD_BAND[0] or dur > BEAT_WINDOW_HARD_BAND[1]:
+        issues.append(("beat_window_length", "error",
+                       f"{src}.beat_window length {dur:.2f}s is outside the "
+                       f"hard trim range {BEAT_WINDOW_HARD_BAND[0]:g}-"
+                       f"{BEAT_WINDOW_HARD_BAND[1]:g}s (recommended effective "
+                       f"beat {BEAT_WINDOW_RECOMMENDED[0]:g}-"
+                       f"{BEAT_WINDOW_RECOMMENDED[1]:g}s)"))
+    elif dur < BEAT_WINDOW_WARN_BAND[0] or dur > BEAT_WINDOW_WARN_BAND[1]:
+        issues.append(("beat_window_length", "warning",
+                       f"{src}.beat_window length {dur:.2f}s is outside the "
+                       f"{BEAT_WINDOW_WARN_BAND[0]:g}-"
+                       f"{BEAT_WINDOW_WARN_BAND[1]:g}s recommended band"))
+    meta = {"start_s": round(start, 3), "end_s": round(end, 3),
+            "duration_s": round(dur, 3),
+            "clip_start_s": round(start - t0, 3),
+            "clip_end_s": round(end - t0, 3),
+            "source": "declared",
+            "anchor_s": round((start + end) / 2.0, 3),
+            "anchor_source": "declared",
+            "in_recommended_band": bool(
+                BEAT_WINDOW_RECOMMENDED[0] <= dur
+                <= BEAT_WINDOW_RECOMMENDED[1])}
+    return start, end, meta, issues
+
+
+def _derive_beat_anchor(seg, t0, t1, extra_moves=None):
+    """Core-action anchor time (absolute) + source label for a segment."""
+    eps = 1e-6
+
+    def clamp(value):
+        return max(t0, min(t1, value))
+
+    # 1. state_diff.contacts -> midpoint of the contact window
+    sd = seg.get("state_diff") if isinstance(seg.get("state_diff"), dict) else None
+    if sd:
+        for c_i, c in enumerate(sd.get("contacts") or []):
+            if not isinstance(c, dict):
+                continue
+            cs = _bw_num(c.get("contact_start_s", c.get("start_s")))
+            ce = _bw_num(c.get("contact_end_s", c.get("end_s")))
+            if cs is not None and ce is not None and ce > cs:
+                return clamp((cs + ce) / 2.0), f"state_diff.contacts[{c_i}]"
+            if cs is not None:
+                return clamp(cs), f"state_diff.contacts[{c_i}].contact_start_s"
+    # 2. blocking movements (segment or timeline-level) that fall in range
+    moves = []
+    blk = seg.get("blocking") if isinstance(seg.get("blocking"), dict) else None
+    if blk:
+        moves += list(blk.get("movements") or [])
+    if extra_moves:
+        moves += list(extra_moves)
+    for m_i, mv in enumerate(moves):
+        if not isinstance(mv, dict):
+            continue
+        ms, me = _bw_num(mv.get("t_start")), _bw_num(mv.get("t_end"))
+        if ms is None or me is None or me <= ms:
+            continue
+        mid = (ms + me) / 2.0
+        if t0 - eps <= mid <= t1 + eps:
+            return clamp(mid), f"blocking.movements[{m_i}]"
+    # 3. speed_ramp point with the lowest rate (slow-motion impact)
+    ramp = seg.get("speed_ramp") or []
+    if isinstance(ramp, list) and ramp:
+        best = None
+        for r_i, r in enumerate(ramp):
+            if not isinstance(r, dict):
+                continue
+            rt, rr = _bw_num(r.get("t")), _bw_num(r.get("rate"))
+            if rt is None or rr is None:
+                continue
+            if t0 - eps <= rt <= t1 + eps:
+                if best is None or rr < best[1]:
+                    best = (rt, rr, r_i)
+        if best is not None:
+            return clamp(best[0]), f"speed_ramp[{best[2]}].t"
+    # 4. entity_time release_on_contact window inside state_diff (above);
+    #    otherwise the segment centre.
+    return (t0 + t1) / 2.0, "segment_center"
+
+
+def _beat_window_meta(seg, t0, t1, src, add, extra_moves=None):
+    """Declared or derived effective-beat window for one timed segment."""
+    duration = t1 - t0
+    if "beat_window" in seg and seg.get("beat_window") is not None:
+        start, end, meta, issues = _validate_beat_window(
+            seg.get("beat_window"), t0, t1, src)
+        for rule, sev, detail in issues:
+            add(rule, False, sev, detail)
+        if meta is not None:
+            add("beat_window", True, "error",
+                f"{src} declared [{meta['start_s']:g}–{meta['end_s']:g}s] "
+                f"({meta['duration_s']:.2f}s)")
+        return meta
+    if duration <= 0:
+        return None
+    length = min(duration, BEAT_WINDOW_DEFAULT_LEN)
+    anchor, anchor_src = _derive_beat_anchor(seg, t0, t1, extra_moves)
+    start = anchor - length / 2.0
+    start = max(t0, min(start, t1 - length))
+    end = start + length
+    meta = {"start_s": round(start, 3), "end_s": round(end, 3),
+            "duration_s": round(length, 3),
+            "clip_start_s": round(start - t0, 3),
+            "clip_end_s": round(end - t0, 3),
+            "source": "derived",
+            "anchor_s": round(anchor, 3),
+            "anchor_source": anchor_src,
+            "in_recommended_band": bool(
+                BEAT_WINDOW_RECOMMENDED[0] <= length
+                <= BEAT_WINDOW_RECOMMENDED[1]),
+            "clamped_to_short_segment": bool(
+                duration < BEAT_WINDOW_RECOMMENDED[0])}
+    add("beat_window", True, "error",
+        f"{src} derived [{meta['start_s']:g}–{meta['end_s']:g}s] "
+        f"({meta['duration_s']:.2f}s, anchor {anchor_src})")
+    return meta
+
+
 def _action_blocking_module():
     """Load action_blocking by natural name (film-pipeline loads this module
     by file path, so its own directory may not be on sys.path)."""
@@ -1241,6 +1406,16 @@ def timeline_compile(spec):
     Abstract "시간정지" wording alone is linted; compiled prompt uses
     "X만 컬러로 움직이고 나머지는 회색으로 완전히 정지" + physical
     evidence. Every entity rate is recorded as a quantized loss.
+
+    beat trim (2026-12-20, harness principle 1): every timed segment gets
+    ``recommended_beat_window`` metadata — declared via seg["beat_window"]
+    ([start_s, end_s] inside t_start..t_end) or derived (2.5 s default
+    centred on the core-action anchor: state_diff contact window, blocking
+    movement, slowest speed_ramp point, else segment centre).  Exposed on
+    timeline_json.events[].recommended_beat_window and top-level
+    ``recommended_beat_windows`` (with clip_start_s/clip_end_s relative to
+    the segment/clip start for the post-edit trim).  Lengths 1.5-3.5 s are
+    the recommended effective beat; 1.0-4.0 s warns, 0.5-8.0 s hard.
     """
     if not isinstance(spec, dict):
         raise TypeError("timeline spec must be a dict")
@@ -1261,6 +1436,11 @@ def timeline_compile(spec):
     prev_end = None
     et_infos = {}
     prev_et_info = None
+    beat_windows = []
+    timeline_moves = []
+    _tblk = spec.get("blocking") if isinstance(spec.get("blocking"), dict) else None
+    if _tblk:
+        timeline_moves = list(_tblk.get("movements") or [])
     for i, seg in enumerate(segs):
         src = f"timeline.segments[{i}]"
         if not isinstance(seg, dict):
@@ -1337,13 +1517,20 @@ def timeline_compile(spec):
                 for efrag in _entity_time_fragments(et_info, label, seg,
                                                     is_release):
                     fragments.append(efrag)
+            bw_meta = _beat_window_meta(seg, t0, t1, src, add,
+                                        timeline_moves)
+            if bw_meta is not None:
+                beat_windows.append({"segment": i, "t_start": t0,
+                                     "t_end": t1, **bw_meta})
             events.append({"t_start": t0, "t_end": t1,
                            "subtitle": seg.get("subtitle"),
                            "transition": trans,
                            "speed_ramp": _jsonable(ramp),
                            "entity_time": _jsonable(seg.get("entity_time")),
-                           "state_diff": _jsonable(seg.get("state_diff"))})
-            check_items = ["5축 유지", "축선", "상태 diff", "전환 종류"]
+                           "state_diff": _jsonable(seg.get("state_diff")),
+                           "recommended_beat_window": bw_meta})
+            check_items = ["5축 유지", "축선", "상태 diff", "전환 종류",
+                           "후편집 유효 비트 트림(1.5~3.5초)"]
             if et_info is not None:
                 check_items.append("개체별 시간율(entity_time)")
                 if et_info.get("frozen"):
@@ -1444,6 +1631,7 @@ def timeline_compile(spec):
                              "events": events,
                              "role": "subtitle/title/beat composition only; "
                                      "not generation physics, not previz"},
+           "recommended_beat_windows": beat_windows,
            "checklist": checklist,
            "critique_pair": {"spec": _jsonable(spec), "critique": None,
                              "note": "fill critique after generation; pair "
