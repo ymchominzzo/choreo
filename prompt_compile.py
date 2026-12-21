@@ -216,7 +216,8 @@ _ABSTRACT_EMOTIONS = {
 _KNOWN_TOP_KEYS = {
     "trace_id", "subject", "character_weights", "facs", "palette",
     "contact", "formation", "timing", "performance", "timeline",
-    "vector_layers", "blocking", "extra_fragments", "negative",
+    "vector_layers", "blocking", "motion_chain", "keyframe_loop",
+    "extra_fragments", "negative",
 }
 
 
@@ -1353,6 +1354,20 @@ def _action_blocking_module():
     return _ab
 
 
+def _motion_chain_module():
+    """Load motion_chain by natural name (same path caveat as above)."""
+    import os as _os
+    import sys as _sys
+    try:
+        import motion_chain as _mc
+    except ModuleNotFoundError:
+        _here = _os.path.dirname(_os.path.abspath(__file__))
+        if _here not in _sys.path:
+            _sys.path.insert(0, _here)
+        import motion_chain as _mc
+    return _mc
+
+
 def _blocking_text(segs):
     """Segment prose fed to the action-blocking prompt scan."""
     parts = []
@@ -1662,6 +1677,10 @@ def compile_prompt(spec):
     timeline {stage, segments:[...]} (three-way timeline compile),
     vector_layers {dial?, layers?, couplings?, reference_frame?} or
     {declaration, scene} (vector-layer compile with one reference frame),
+    motion_chain {actions:[{name?, t_start?, t_end?, decompose?, chain?}]}
+    (motion_chain.validate_motion_chain + compile_motion_chain),
+    keyframe_loop {source?, steps?, keyframes?, fix_windows?, smoothing?}
+    (motion_chain.validate_keyframe_loop + compile_keyframe_loop),
     extra_fragments [str] (verbatim), negative [str] (verbatim).
     Any other key is recorded in unsupported, never silently ignored.
     """
@@ -1696,6 +1715,8 @@ def compile_prompt(spec):
         c.unsupported.extend(timeline_result["unsupported"])
     vector_result = None
     blocking_result = None
+    motion_result = None
+    keyframe_result = None
     if "blocking" in spec:
         ab = _action_blocking_module()
         blocking_decl = spec["blocking"]
@@ -1709,6 +1730,32 @@ def compile_prompt(spec):
         else:
             c.lose("blocking", blocking_decl,
                    "blocking must be an object declaration", "dropped")
+    if "motion_chain" in spec:
+        mc = _motion_chain_module()
+        motion_decl = spec["motion_chain"]
+        if isinstance(motion_decl, dict):
+            validate_res = mc.validate_motion_chain(motion_decl)
+            compile_res = mc.compile_motion_chain(motion_decl)
+            c.fragments.extend(compile_res["prompt_fragments"])
+            c.unsupported.extend(compile_res["unsupported"])
+            motion_result = {"validate": validate_res,
+                             "compile": compile_res}
+        else:
+            c.lose("motion_chain", motion_decl,
+                   "motion_chain must be an object declaration", "dropped")
+    if "keyframe_loop" in spec:
+        mc = _motion_chain_module()
+        loop_decl = spec["keyframe_loop"]
+        if isinstance(loop_decl, dict):
+            validate_res = mc.validate_keyframe_loop(loop_decl)
+            compile_res = mc.compile_keyframe_loop(loop_decl)
+            c.fragments.extend(compile_res["prompt_fragments"])
+            c.unsupported.extend(compile_res["unsupported"])
+            keyframe_result = {"validate": validate_res,
+                               "compile": compile_res}
+        else:
+            c.lose("keyframe_loop", loop_decl,
+                   "keyframe_loop must be an object declaration", "dropped")
     if "vector_layers" in spec:
         # local import: works when loaded from the checkout (film-pipeline
         # loads this module by file path, so the module directory may not
@@ -1757,6 +1804,10 @@ def compile_prompt(spec):
         out["vector_layer_compile"] = vector_result
     if blocking_result is not None:
         out["blocking_compile"] = blocking_result
+    if motion_result is not None:
+        out["motion_chain_compile"] = motion_result
+    if keyframe_result is not None:
+        out["keyframe_loop_compile"] = keyframe_result
     if "trace_id" in spec:
         out["trace_id"] = _jsonable(spec["trace_id"])
     return out

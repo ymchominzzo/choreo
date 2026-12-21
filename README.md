@@ -24,6 +24,7 @@ python3 test_detail_fields.py   # 디테일 상향 보정 층 테스트 (vendor 
 python3 test_video_extract.py   # 남의 영상 분석 추출 테스트 (vendor 불필요)
 python3 test_vector_layers.py   # 벡터 층(스타일·배경·카메라) 엔진 + 수용 테스트 5종 (vendor 불필요)
 python3 test_action_blocking.py  # 실사 액션 블로킹(진영·인물고정·임의이동·물리 인과·off-hand) 린트·컴파일 테스트 (vendor 불필요)
+python3 test_motion_chain.py  # 운동 사슬·동작 분해·프리비즈→키프레임 역추출 루프 린트·컴파일 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -784,3 +785,48 @@ DSL 인과 층을 대체하지 않는다.
   대비·레인·3/4 사선·이동·근접 거리·타깃·오사·3박자·off-hand·허공 잡기·과장), 산문 스캔
   (좀비 프롬프트 텍스트 전 규칙 검출/깨끗한 문장 통과/선언 movements·off-hand 억제),
   컴파일 조각·손실 기록, `timeline_compile`·`compile_prompt` 연계·결정론.
+
+## 운동 사슬·프리비즈→키프레임 역추출 루프 (motion_chain.py, 2026-12-21)
+
+사용자 승인 검술·모션 파이프라인 규칙(명세 `docs/motion-chain-spec-20261221.md`)을
+선언·린트·컴파일로 옮긴 층. 생성기 밖의 선언·검사 층이며 모델 준수를 보장하지 않는다.
+어휘 가이드는 swordskill `motion-chain/SKILL.md`(실루엣·그립·칼집 클리어런스 잠금).
+
+- **운동 사슬** `validate_motion_chain(decl)` (verdict/1, tool `motion_chain`):
+  `actions[].decompose`(발/골반/팔 위치 분해)와 `chain`(링크별 정점 시각,
+  `{pelvis, shoulders, arm, blade_tip}` 또는 `[{part, t}]`, 한국어 키 허용)을 본다.
+  - `motion_decompose_distal_only`(오류): 분해가 말단(손·손목·칼·무기)만 — 중심에서
+    말단으로 가는 사슬이 성립하지 않음. `motion_decompose_center_missing`(경고):
+    기본 요소에 골반/코어 없음. `motion_decompose_missing`/`unknown`/`format`.
+  - `motion_chain_wrist_driven`(오류): 정점 시각이 `pelvis < shoulders < arm < blade_tip`
+    순으로 엄격히 증가하지 않음(팔·칼끝 선행 = 손목 구동). `motion_chain_incomplete`(오류):
+    4링크 누락. `motion_chain_missing`/`bounds`/`unknown_link`(경고), `motion_chain_order`(통과 기록).
+  - 컴파일 `compile_motion_chain` (`motion-chain-compile/1`): `동작 분해: 발 → 골반 → 팔 — …`
+    + `베기는 손목이 아니라 골반에서 시작됨 — 회전의 힘 정점이 골반 → 어깨 → 팔 → 칼끝 순서로
+    차례로 전달됨 (골반 0–25%, 어깨 25–50%, 팔 50–75%, 칼끝 75–100% 구간)` 조각. 정점 시각은
+    구간 대비 25% 밴드 `quantized`(구간 없으면 `partial`), 어긋남·누락·말단 전용은 `dropped`.
+- **프리비즈→키프레임 역추출 루프** `validate_keyframe_loop(decl)` (verdict/1, tool
+  `keyframe_loop`): `source`(previz/first_clip), `steps`, `keyframes`, `fix_windows`,
+  `smoothing`, `clip_duration_s`.
+  - `source`: 원샷(text→video) 값은 `keyframe_loop_oneshot`(오류), 모르는 값은 경고.
+  - `steps`: 표준 7단계 `decompose → rough_motion → previz → keyframe_extract → regenerate
+    → timestamp_fix → apply`. `keyframe_extract`·`regenerate` 누락 오류
+    (`keyframe_loop_step_missing`), 순서 이탈 오류(`keyframe_loop_step_order`), 추출 앞에
+    프리비즈/러프 모션 단계 없음 오류(`keyframe_loop_source_missing`).
+  - `keyframes`: `[{t, pose}]` 또는 정수 개수. 2장 미만 오류, 권장 4~12장(워크플로 예: 8장)
+    밖은 경고(`keyframe_loop_keyframe_count`). `t` 엄격 증가·클립 범위 검사.
+  - `fix_windows`: 타임스탬프 핀포인트 수정 `[{t_start, t_end, instruction}]`. 폭 1.0초 초과는
+    `keyframe_loop_fix_window_wide` 경고, 겹침 경고, 클립 밖 오류, 지시문 없음 오류.
+  - 컴파일 `compile_keyframe_loop` (`keyframe-loop-compile/1`): `러프한 프리비즈에서 역동적인
+    중간 포즈 키프레임 이미지 8장을 뽑아 레퍼런스로 다시 투입하고 …`, `루프 순서: …`,
+    키프레임별 `[0.40–0.45초 구간] 역동적인 중간 포즈: …`(0.05초 밴드 `quantized`),
+    `[3.20–3.60초 구간만 수정] 지시문 — 이 구간 밖의 동작과 타이밍은 그대로 유지함`
+    (초 단위는 문장에 그대로, `partial`).
+- **배선**: `compile_prompt` 최상위 `motion_chain`·`keyframe_loop` 키를 받아 조각·손실을
+  합치고 `motion_chain_compile`·`keyframe_loop_compile`에 남긴다(비객체는 `dropped`).
+- **한계**: 선언·린트·컴파일 층일 뿐 모델 준수를 보장하지 않는다. 칼집 클리어런스와 1프레임
+  스냅백(24fps 약 0.017초)은 생성 후 사람 프레임 검수 항목이다. 임계값(권장 키프레임 4~12장,
+  수정 구간 1.0초)은 가정값이다.
+- **테스트** `test_motion_chain.py`(62 tests): 운동 사슬 순서·경계·한국어 키·분해 말단 전용·
+  누락, 루프 원샷·단계 순서·키프레임 수·시간·수정 구간 폭/겹침, 컴파일 조각·손실 기록,
+  `compile_prompt` 연계·결정론.
