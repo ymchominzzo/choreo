@@ -25,6 +25,7 @@ python3 test_video_extract.py   # 남의 영상 분석 추출 테스트 (vendor 
 python3 test_vector_layers.py   # 벡터 층(스타일·배경·카메라) 엔진 + 수용 테스트 5종 (vendor 불필요)
 python3 test_action_blocking.py  # 실사 액션 블로킹(진영·인물고정·임의이동·물리 인과·off-hand) 린트·컴파일 테스트 (vendor 불필요)
 python3 test_motion_chain.py  # 운동 사슬·동작 분해·프리비즈→키프레임 역추출 루프 린트·컴파일 테스트 (vendor 불필요)
+python3 test_gnm_bridge.py     # GNM 선택 모듈(gnm_bridge·pose_sheet·link_peaks) 테스트 — stdlib 17건 + GNM 통합(환경 있을 때)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -830,3 +831,76 @@ DSL 인과 층을 대체하지 않는다.
 - **테스트** `test_motion_chain.py`(62 tests): 운동 사슬 순서·경계·한국어 키·분해 말단 전용·
   누락, 루프 원샷·단계 순서·키프레임 수·시간·수정 구간 폭/겹침, 컴파일 조각·손실 기록,
   `compile_prompt` 연계·결정론.
+
+## GNM 브리지·포즈시트 (gnm_bridge.py·pose_sheet.py, 2026-12-22, 선택 모듈)
+
+`gnm_bridge.py`와 `pose_sheet.py`는 **선택 모듈**이다 — choreo 코어(engine·motion_chain·
+prompt_compile 등)는 계속 표준 라이브러리만 쓴다. 선택 모듈이 없거나 의존성이 없어도 기존 테스트는
+전부 통과하고, `gnm_bridge` import 자체도 numpy 없이 된다(무거운 import는 함수 안에서 하고, 없으면
+설치 안내를 담은 `ImportError`). 스키마·API 상세는 `docs/gnm-bridge-spec-20261222.md`.
+
+- **외부 연동(선택, Apache-2.0)**: google/GNM(`github.com/google/GNM`, main `69a73d4`/google-gnm
+  3.0.0)과 HF `google/gnm-v4` `v4_0/gnm_body.npz`(78.7MB, gated=false). choreo 자체 라이선스
+  (PolyForm Noncommercial 1.0.0)는 그대로이며 GNM 코드·가중치를 재배포하지 않는다.
+- **설치(NumPy-only, TensorFlow 불필요)**:
+  `git clone https://github.com/google/GNM && pip install --no-deps ./GNM` +
+  `pip install numpy absl-py etils jaxtyping typing_extensions immutabledict scipy`(+PNG는 `pillow`).
+  google-gnm은 PyPI에 없고 `pip install .`은 TensorFlow를 끌고 오므로 `--no-deps`. 모델은 첫
+  `load_full_model()`이 내려받거나 `GNM_CACHE_DIR`/`cache_dir=`/`path=`로 지정.
+- **스켈레톤 부분 로드** `load_skeleton(path=None, cache_dir=None)` — npz에서 7키만 zipfile로 읽는다
+  (`template_joint_positions`·`joint_identity_basis`·`joint_parent_indices`·`joint_names`·
+  `bone_aligned_template_joint_orientations`·`skeletal_pca_mapping`·`template_vertex_positions`,
+  0.74MB, ~0.03s). 전체 메시 옵션: `load_full_model()`(1.7s, ~480MB RSS) → `posed_vertices(model,
+  rotations)`(37,105 정점)·`model.triangles`(74,000).
+- **축 변환(bone_aligned ↔ world)**: GNM Body v4 `rotation_frame='bone_aligned'` — 월드 축 `a`·각 `θ`
+  → `r_bone = B_j^T (θ â)` (`world_axis_to_bone_aligned(skeleton, joint, world_axis, angle_rad)`),
+  `bone_aligned_to_world_aligned()` / `world_aligned_to_bone_aligned()` (`r_world = B_j r_bone`, GNM
+  내부 식 그대로), `local_axis_world_direction(skeleton, joint, k)` (= B_j[:, k]).
+- **좌표 변환**: GNM(+x 인물 왼쪽·+y 위·+z 정면) → choreo(`-x, y, -z`) `gnm_to_choreo_point()`
+  (180° 요 회전). choreo `engine.project()`는 +x를 화면 오른쪽으로 둔다(x=화면 오른쪽, 작은 z가
+  카메라 앞) — 이 변환으로 GNM 정면이 카메라(−z) 쪽을 향하고 인물 왼손은 화면 왼쪽에 온다(choreo
+  기존 월드 규약과 같은 좌우).
+- **`fk_track(skeleton, rotations, identity=None, translation=None, fps=30.0, links=None)`** →
+  `gnm-pose-track/1` JSON dict: `{schema, coordinate_frame:'gnm_world', rotation_frame, fps, frames,
+  joint_names[64], joint_parents[64](root −1), world_joints[T][64][3](m),
+  local_angular_speeds[T][64](rad/s, 자기 채널), links{pelvis, shoulders, arm, blade_tip:
+  {channels, point, points[T][3]}}}`. `local_angular_speeds`는 관절 j의 로컬 회전행렬 R_j(t)의
+  이웃 프레임 간 측지 각/Δt(내부 중심차분, `arctan2`로 소각 정밀도 보존) — 부모 회전·루트 위치는
+  들어가지 않는다. `default_links(side='left', blade_length_m=0.9)`가 채널 관절과 대표점 규칙
+  (pelvis=hips, shoulders=양 어깨 중점, arm=elbow, blade_tip=hand+0.9m×unit(middle_1−hand) 가상 칼끝).
+- **`motion_chain.link_peaks(track, mapping=None)`** (stdlib): 링크 채널의 자기 채널 각속도를 직교 합
+  sqrt(Σ s_c²)으로 묶어 최댓값(동률이면 이른 프레임)의 시각 `k/fps`를 `{pelvis, shoulders, arm,
+  blade_tip}`으로 돌려준다 — 기존 `validate_motion_chain()`의 `chain` 필드에 그대로. 월드 위치
+  속도를 쓰면 (1) hips 루트는 자기 원점 회전이라 위치 속도가 항상 0, (2) 자식 관절 월드 속도에 부모
+  기여가 섞여 엘보 월드 정점(0.117s)이 어깨 로컬 정점(0.183s)보다 앞서 `motion_chain_wrist_driven`
+  오탐이 난다 — link_peaks는 로컬 각속도만 본다.
+- **`pose_sheet.project_track(track, lens_spec=None, camera=None, frames=None, entity='gnm')`**
+  (stdlib): `engine.project()` 규격(센서 36×20.25mm·1920×1080) 2D `nodes`/`edges`
+  (`{schema:'gnm-pose-sheet/1', frames:[{frame, t, skeleton:{nodes, edges}, links}], lens, camera}`).
+  노드 `{id:'gnm.<joint>', entity, joint, screen, depth_m, in_frame}`, 엣지 63본(부모→자식).
+  `auto_camera(track)`는 몸이 화면의 ~72%를 채우도록 카메라 위치를 잡는다(기본 카메라 (0,2,−20)는
+  20m 거리라 인물이 작다).
+- **PNG(선택 Pillow)**: `render_frame_png(track, frame_index, out_path, camera=None, silhouette=None,
+  triangles=None)`(기본 960×540; 스틱맨 + blade_tip 무기 선 + 선택 실루엣)와
+  `render_pose_sheet(track, out_path, frames=None, count=4, cols=None, silhouette={frame: verts}, ...)`
+  (키프레임 그리드; 실루엣은 `posed_vertices()` 정점 + `model.triangles`를 삼각형 폴리곤으로 채움 ~0.3s/
+  프레임, 삼각형 없으면 점찍기).
+- **실측(2026-12-22, 60fps 0.50s 왼팔 대각베기 합성 모션, 스켈레톤 부분 로드)**: 자기 채널 각속도 정점
+  `pelvis 0.100 < shoulders 0.183 < arm 0.283 < blade_tip 0.317s` → `validate_motion_chain` 통과
+  (`motion_chain_order`), `compile_motion_chain`이 `베기는 손목이 아니라 골반에서 시작됨 — …` 생성
+  (양자화 손실 4건). 같은 모션의 월드 위치 속도는 pelvis 0.000s(루트 정지)·arm 0.117s로 어긋난다.
+  FK는 google-gnm 전체 모델 `joint_transforms_world`와 최대 차 0.0, `fk_track` 31프레임 ~0.13s,
+  `link_peaks` ~0.2ms, `project_track` 31프레임 ~0.02s, 실루엣 PNG ~0.3s/프레임, 4키프레임 실루엣
+  그리드 ~1.1s(모두 CPU).
+- **테스트** `test_gnm_bridge.py`(21 tests): stdlib 17건(numpy/PIL 없이 `python3 -S` 통과) — `link_peaks`
+  정점 패턴·직교 합·동률·mapping·오류, 월드 위치 속도 `wrist_driven` 오탐 방지, 좌표 변환(카메라 방향),
+  `nodes/edges` 투영의 `engine.project()` 일치·뒤쪽 카메라 노드·`auto_camera`·`pick_frames`, 스틱맨 PNG,
+  numpy/PIL 누락 `ImportError` 안내, 트랙 JSON 왕복. GNM 통합 3건(venv: numpy+google-gnm+`gnm_body.npz`)
+  — 부분 로드 크기(<1MB)·축 변환 항등·전체 모델 FK 패리티, 베기 정점 `0.100<0.183<0.283<0.317` 통과·
+  월드 속도 함정, 실루엣 PNG·4키프레임 그리드. 위임 실행:
+  `GNM_CACHE_DIR=... CHOREO_GNM_PYTHON=<venv python> python3 test_gnm_bridge.py`.
+- **한계**: GNM Body는 2026-12-21 공개 프리뷰(API·가중치 버전 변동 가능). 포즈 보정 없음(LBS 과굽힘
+  부피 손실 가능), 관절 한계값 없음(한계표는 우리 쪽 정의 필요), 영상→Body 포즈 추정기 없음(포즈 벡터는
+  직접 저작·외부 피팅). `blade_tip` 길이 0.9m·양 어깨 채널·직교 합 규칙은 가정값이다. choreo 화면
+  규약(+x 화면 오른쪽, 물리 카메라 대비 좌우 반전)은 그대로 승계한다 — 실제 촬영 카메라처럼 좌우를
+  맞추려면 choreo 전체 화면 규약을 바꿔야 하는 별개 사안이다.

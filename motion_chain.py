@@ -87,6 +87,18 @@
 ``compile_motion_chain(decl)`` / ``compile_keyframe_loop(decl)`` 은 시각 문장
 조각을 만들고, 번역에서 버려지거나 구간으로 뭉개진 것은 ``unsupported`` 에
 ``quantized``/``partial``/``dropped`` 로 남긴다.
+
+3. ``link_peaks(track)`` — ``gnm-pose-track/1``(선택 모듈 gnm_bridge 가 만든 FK
+   트랙, stdlib 만으로 읽는다)에서 ``chain`` 에 그대로 넣을 정점 시각을 뽑는다.
+   신호는 **자기 채널 로컬 각속도**(``local_angular_speeds``)다. 월드 위치
+   속도는 루트(hips)가 항상 0이고 자식 관절에 부모 기여가 섞여 순서를 어긋낸다.
+   선언::
+
+       track = gnm_bridge.fk_track(skeleton, rotations, fps=60.0)
+       decl = {"actions": [{"name": "diagonal slash", "t_start": 0.0,
+                            "t_end": 0.5, "decompose": ["foot", "pelvis", "arm"],
+                            "chain": link_peaks(track)}]}
+       validate_motion_chain(decl)   # pelvis < shoulders < arm < blade_tip
 """
 
 from __future__ import annotations
@@ -96,7 +108,7 @@ import math
 import re
 
 __all__ = [
-    "validate_motion_chain", "compile_motion_chain",
+    "validate_motion_chain", "compile_motion_chain", "link_peaks",
     "validate_keyframe_loop", "compile_keyframe_loop",
     "CHAIN_LINKS", "CHAIN_ALIASES", "DECOMPOSE_BASE", "DECOMPOSE_DISTAL",
     "LOOP_STEPS", "LOOP_STEP_ALIASES", "LOOP_SOURCES", "ONESHOT_SOURCES",
@@ -1008,6 +1020,113 @@ def compile_keyframe_loop(decl):
 
     return {"schema": "keyframe-loop-compile/1",
             "prompt_fragments": fragments, "unsupported": unsupported}
+
+
+# ------------------------------------------ gnm-pose-track/1 → chain peaks
+
+def _link_channel_indexes(link, channels, names):
+    """해석된 채널 목록 → 관절 인덱스 목록. 형식 오류는 ValueError."""
+    if isinstance(channels, dict):
+        channels = channels.get("channels")
+    if isinstance(channels, (str, int)) and not isinstance(channels, bool):
+        channels = [channels]
+    if not isinstance(channels, (list, tuple)) or not channels:
+        raise ValueError(f"link '{link}' channels must be a non-empty list of "
+                         "joint names or indexes")
+    idxs = []
+    for ch in channels:
+        if isinstance(ch, bool):
+            raise ValueError(f"link '{link}' channel must be a joint name or "
+                             f"index, got {ch!r}")
+        if isinstance(ch, int):
+            if not 0 <= ch < len(names):
+                raise ValueError(f"link '{link}' channel index {ch} out of "
+                                 f"range 0..{len(names) - 1}")
+            idxs.append(ch)
+        elif isinstance(ch, str):
+            try:
+                idxs.append(names.index(ch))
+            except ValueError as exc:
+                raise ValueError(f"link '{link}' channel '{ch}' is not in "
+                                 f"track joint_names (known: {list(names)})") from exc
+        else:
+            raise ValueError(f"link '{link}' channel must be a joint name or "
+                             f"index, got {ch!r}")
+    return idxs
+
+
+def link_peaks(track, mapping=None):
+    """gnm-pose-track/1 → {pelvis, shoulders, arm, blade_tip: 정점 시각(초)}.
+
+    기존 ``validate_motion_chain()`` / ``compile_motion_chain()`` 의 ``chain``
+    필드에 그대로 넣을 수 있는 사전을 돌려준다(표준 라이브러리만 — numpy 없이
+    동작한다).
+
+    신호는 **자기 채널 로컬 각속도** ``track["local_angular_speeds"]`` 다.
+    월드 위치 속도를 쓰면 두 함정에 빠진다:
+
+    - ``hips`` 루트 회전은 자기 원점 기준이라 **루트 위치 속도가 항상 0** —
+      정점이 0초로 잡힌다.
+    - 자식 관절의 월드 속도에는 부모 기여가 섞인다 — 엘보 로컬 회전 정점이
+      0.27초여도 엘보 월드 위치 속도 정점은 0.12초로 당겨져 어깨(0.18초)보다
+      앞서고 ``motion_chain_wrist_driven`` 오탐이 난다.
+
+    그래서 링크마다 채널 관절(예: arm = [left_arm, left_elbow])의 자기 채널
+    각속도를 직교 합 ``sqrt(Σ s_c²)`` 로 묶고, 그 최댓값(동률이면 가장 이른
+    프레임)의 시각 ``k / fps`` 를 정점으로 쓴다.
+
+    mapping: None 이면 ``track["links"][link]["channels"]``, 아니면
+    ``{link: [관절 이름 또는 인덱스, ...]}``. 표준 4링크(CHAIN_LINKS) 중
+    mapping 에 있는 링크만 CHAIN_LINKS 순서로 돌려준다. 채널이 없는 링크는
+    빠지고, 그러면 ``validate_motion_chain`` 이 ``motion_chain_incomplete`` 를
+    낸다. 형식 오류·모르는 관절 이름은 ValueError.
+    """
+    if not isinstance(track, dict):
+        raise TypeError("track must be a gnm-pose-track/1 dict")
+    speeds = track.get("local_angular_speeds")
+    if not isinstance(speeds, list) or not speeds:
+        raise ValueError("track has no local_angular_speeds frames")
+    fps = track.get("fps")
+    if not _is_number(fps) or fps <= 0:
+        raise ValueError(f"track fps must be a positive number, got {fps!r}")
+    names = track.get("joint_names")
+    if not isinstance(names, list) or not names:
+        raise ValueError("track has no joint_names")
+    if len(set(names)) != len(names):
+        raise ValueError("track joint_names must be unique")
+    if mapping is None:
+        links = track.get("links")
+        if not isinstance(links, dict) or not links:
+            raise ValueError("track has no links map — pass mapping="
+                             "{link: [joint channels]}")
+        mapping = {}
+        for link, entry in links.items():
+            mapping[link] = entry.get("channels") if isinstance(entry, dict) else entry
+    elif not isinstance(mapping, dict):
+        raise ValueError("mapping must be {link: [joint names or indexes]}")
+
+    peaks = {}
+    for link in CHAIN_LINKS:
+        if link not in mapping:
+            continue
+        idxs = _link_channel_indexes(link, mapping[link], names)
+        best_k, best_energy = 0, None
+        for k, row in enumerate(speeds):
+            if not isinstance(row, (list, tuple)) or len(row) != len(names):
+                raise ValueError(
+                    f"local_angular_speeds[{k}] must list {len(names)} joint "
+                    f"speeds (one per joint_names entry)")
+            energy = 0.0
+            for idx in idxs:
+                v = row[idx]
+                if not _is_number(v):
+                    raise ValueError(f"local_angular_speeds[{k}][{idx}] must be "
+                                     f"a number, got {v!r}")
+                energy += float(v) * float(v)
+            if best_energy is None or energy > best_energy:
+                best_energy, best_k = energy, k
+        peaks[link] = round(best_k / float(fps), 6)
+    return peaks
 
 
 # ------------------------------------------------------------- CLI smoke
