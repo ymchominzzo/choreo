@@ -53,6 +53,7 @@ python3 test_previz_bundle.py   # 무상태 3D 프리비즈 번들(choreo_previz
 python3 test_world_loop.py      # 멀티샷 월드 상태 루프·연출조건 프리셋(choreo_world_loop_validate) 테스트
 python3 test_previz_3d.py       # BVH 출력(네이티브 회전 채널 포함) 테스트
 python3 test_surface_decals.py  # 표면 데칼·파편 시뮬(dream-engine MIT 포트)+world_loop 이어가기 테스트 (vendor 불필요)
+python3 test_deformation_guide.py  # 변형·충격 접지 가이드(재질별 변형 정도·장르 상한·1~3프레임 중첩 변형) 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -1090,3 +1091,26 @@ Shot N 의 end-state 가 Shot N+1 의 start-state 로 자동 바인딩된다(쓰
 - MIT 출처: `LSP-Game-Studio/dream-engine` — `packages/engine/src/decals.ts` (blob `c457758f…`),
   `packages/engine/src/debris.ts` (blob `447b2c9e…`), LICENSE MIT (Copyright (c) 2026 LSP Game Studio,
   blob `a13b47a9…`).
+
+## 변형·충격 접지 가이드 (deformation_guide.py, 2026-12-25)
+
+사용자 지시 `"[#73776] 변형정도에대한 가이드, 운동중첩(충격 접지)지점변형에 대한 가이드라인도 필요함."` — 순수 표준
+라이브러리 **가이드 계산 모듈**(MCP 도구 아님). #0 WORLD_LOCK 의 설계된 외형 변화(`cumulative_damage`)와
+`surface_decals` 영구 데칼을 같은 규칙으로 잇는다.
+
+- **재질별 변형 정도 `MATERIAL_PROFILES`** — **소성(영구 잔류, `cumulative_damage` 영구 데칼/흉터 발행)**:
+  `metal_shutter`(함몰·칼자국) · `concrete`(균열·파편) · `wood`(쪼개짐). **탄성(2~6프레임 내 복원)**:
+  `skin_muscle`(피부·근육) · `shoe_sole`(신발 밑창) · `cloth_garment`(천·옷자락).
+- **장르 과장 상한 `DEFORMATION_GENRE_CAPS`**(비율) — `realistic`(압축 ≤ 6%·실물 비례 최소) ·
+  `stylized`(≤ 15%·중간) · `cel`(≤ 35%·부피 보존 스쿼시&스트레치 허용). 축: `max_compression` ·
+  `max_bulge_ratio` · `max_wave_ratio`.
+- **운동 중첩·충격 접지 지점 변형 `compute_impact_overlap(material, normal=, impact_speed=, contact_point=,
+  deformation_scale=, genre=, frames=)`** — 접촉점 중심 **1~3프레임**(기본 3), 관통·즉시 강체 튕김 금지:
+  ① `local_compression` — 접촉점만 `-normal` 로 국소 압축 ② `tangential_bulge` — 접선 부피 보존 팽창
+  (`b = 1/sqrt(1-c) - 1`, `(1+b)^2(1-c)=1`) ③ `follow_through` — 후폭풍 파동 + 소성이면 잔류 함몰
+  (`residual_compression_m = 0.6 × peak`) · `emits_persistent_scar`. 탄성은 `recovery_frame`(2~6, 변형량 비례)에 복원.
+  `frames=2` 는 ②③을 한 프레임에 합치고 `frames=1` 은 ①만 쓴다. `deformation_scale=0`/`impact_speed=0` 은 변형 0.
+- **데칼 연결 `suggest_decal(result, host_id)`** — 소성 흉터만 `surface_decals.DecalSystem.add()` 옵션 dict
+  (`persistent=True` · `host_id`+`surface_type` 물리 바인딩 · `pattern` ∈ `DECAL_PATTERNS`). 탄성은 `None`.
+  `guide_table()` 은 재질·장르 상한·단계 표 전체(JSON 안전).
+- 테스트: `python3 test_deformation_guide.py` (38건, `python3 -S` 순수 stdlib 경로 포함).
