@@ -18,6 +18,17 @@
 실루엣은 GNM 전체 메시 정점(37,105)과 삼각형(74,000)을 넘기면 삼각형 폴리곤
 채우기로 그린다(`gnm_bridge.load_full_model()` + `posed_vertices()`). 삼각형이
 없으면 정점 점찍기로 대신한다.
+
+좌표 규약 `camera_convention="legacy"|"physical"` (2026-12-24 추가, 기본값은 기존
+동작 보존을 위해 "legacy"):
+- "legacy": 기존 `gnm_to_choreo_point()` 그대로 `(-x, y, -z)`. choreo 화면 규약
+  (+x=화면 오른쪽, `engine.project()`)과 맞물려 물리 카메라 대비 좌우가 반전된다
+  (카메라를 마주 본 인물의 왼손이 화면 왼쪽에 온다 — 거울상).
+- "physical": `gnm_to_choreo_point()` 후 X 를 한 번 더 부정 `(x, y, -z)` — 물리
+  핀홀 카메라로 본 상. 카메라를 마주 본 인물의 왼손(GNM +x)이 화면 오른쪽
+  (`screen_x > IMAGE_PX[0]/2`)에 온다. ControlNet·Blender·glTF 출력용.
+  카메라 x=0 이면 legacy 화면의 정확한 좌우 반전(px_physical = 1920 − px_legacy),
+  깊이·세로 좌표는 같다. 모든 공개 함수가 같은 인자를 받는다.
 """
 
 from __future__ import annotations
@@ -29,11 +40,35 @@ import engine
 from gnm_bridge import gnm_to_choreo_point
 
 __all__ = [
-    "SHEET_SCHEMA", "project_track", "auto_camera", "pick_frames",
+    "SHEET_SCHEMA", "CAMERA_CONVENTIONS", "to_choreo_point",
+    "project_track", "auto_camera", "pick_frames",
     "project_vertices", "render_frame_png", "render_pose_sheet",
 ]
 
 SHEET_SCHEMA = "gnm-pose-sheet/1"
+CAMERA_CONVENTIONS = ("legacy", "physical")
+
+
+def check_camera_convention(camera_convention):
+    """camera_convention 검증 — 모르는 값이면 ValueError."""
+    if camera_convention not in CAMERA_CONVENTIONS:
+        raise ValueError(
+            f"camera_convention must be one of {CAMERA_CONVENTIONS}, "
+            f"got {camera_convention!r}")
+    return camera_convention
+
+
+def to_choreo_point(point, camera_convention="legacy"):
+    """GNM 월드 점 (x,y,z) → 화면 투영에 쓰는 choreo 월드 점.
+
+    "legacy"   : gnm_to_choreo_point 그대로 (-x, y, -z) — 기존 동작.
+    "physical" : 그 X 를 한 번 더 부정 (+x, y, -z) — 물리 핀홀 카메라.
+    """
+    check_camera_convention(camera_convention)
+    x, y, z = gnm_to_choreo_point(point)
+    if camera_convention == "physical":
+        x = -x
+    return (x, y, z)
 
 _BG = (16, 17, 21)
 _SILHOUETTE = (74, 80, 96)
@@ -86,17 +121,21 @@ def _track_parts(track):
     return names, parents, world, float(fps), len(world)
 
 
-def project_track(track, lens_spec=None, camera=None, frames=None, entity="gnm"):
+def project_track(track, lens_spec=None, camera=None, frames=None, entity="gnm",
+                  camera_convention="legacy"):
     """gnm-pose-track/1 → 2D 투영 관절 nodes/edges (engine.project() 규격 호환).
 
-    반환:: {schema: 'gnm-pose-sheet/1', fps, lens, camera,
+    반환:: {schema: 'gnm-pose-sheet/1', fps, lens, camera, camera_convention,
             frames: [{frame: k, t: k/fps, skeleton: {nodes, edges}, links}]}
     각 노드: {id: '<entity>.<joint>', entity, joint, screen: [px, py] | None,
               depth_m, in_frame}. 좌표는 engine.project() 와 같은 1920×1080 px.
     엣지: [부모 id, 자식 id] — joint_parents 의 부모→자식 본(루트 제외).
     links: 링크 대표점(예: blade_tip 가상 칼끝)의 화면 좌표 [px, py] | None.
     frames: None → 전체 프레임, 아니면 프레임 인덱스 목록.
+    camera_convention: "legacy"(기본, 기존 동작) | "physical"(물리 카메라 — 좌우
+    반전, `to_choreo_point()` 참고).
     """
+    check_camera_convention(camera_convention)
     names, parents, world, fps, total = _track_parts(track)
     lens = engine.resolve_lens(lens_spec)
     cam = {**engine.DEFAULT_CAMERA, **(camera or {})}
@@ -124,7 +163,7 @@ def project_track(track, lens_spec=None, camera=None, frames=None, entity="gnm")
         nodes = []
         for j, name in enumerate(names):
             w = world[k][j]
-            proj = engine.project(gnm_to_choreo_point(w), lens, cam)
+            proj = engine.project(to_choreo_point(w, camera_convention), lens, cam)
             nodes.append({
                 "id": id_of[j], "entity": entity, "joint": name,
                 "screen": proj["screen"], "depth_m": proj["depth_m"],
@@ -135,7 +174,7 @@ def project_track(track, lens_spec=None, camera=None, frames=None, entity="gnm")
             pts = entry.get("points") if isinstance(entry, dict) else None
             if not isinstance(pts, list) or k >= len(pts):
                 continue
-            proj = engine.project(gnm_to_choreo_point(pts[k]), lens, cam)
+            proj = engine.project(to_choreo_point(pts[k], camera_convention), lens, cam)
             link2d[link] = proj["screen"]
         out_frames.append({
             "frame": k, "t": round(k / fps, 6),
@@ -148,6 +187,7 @@ def project_track(track, lens_spec=None, camera=None, frames=None, entity="gnm")
         "lens": {**lens, "sensor_mm": list(engine.SENSOR_MM),
                  "image_px": list(engine.IMAGE_PX)},
         "camera": {"pos": list(cam["pos"]), "focus_m": cam.get("focus_m")},
+        "camera_convention": camera_convention,
         "frames": out_frames,
     }
 
@@ -168,12 +208,15 @@ def pick_frames(total, count=4):
     return idx
 
 
-def auto_camera(track, lens_spec=None, frames=None, fill=0.72):
+def auto_camera(track, lens_spec=None, frames=None, fill=0.72, camera_convention="legacy"):
     """몸(관절 + 링크 점)이 세로/가로 화면의 `fill` 비율을 채우도록 카메라 위치 결정.
 
     choreo 카메라 규약(위치만, +z 시선)을 그대로 쓰므로 화면 중앙 정렬은
     카메라 x·y 를 몸 중심에 맞추는 것으로 한다.
+    camera_convention 은 project_track 과 같은 뜻이며, 같은 값을 넘겨야 카메라가
+    그 규약의 몸 중심(x)에 맞는다.
     """
+    check_camera_convention(camera_convention)
     names, _parents, world, _fps, total = _track_parts(track)
     lens = engine.resolve_lens(lens_spec)
     if frames is None:
@@ -181,7 +224,7 @@ def auto_camera(track, lens_spec=None, frames=None, fill=0.72):
     xs, ys, zs = [], [], []
     for k in frames:
         for w in world[k]:
-            x, y, z = gnm_to_choreo_point(w)
+            x, y, z = to_choreo_point(w, camera_convention)
             xs.append(x); ys.append(y); zs.append(z)
     for entry in (track.get("links") or {}).values():
         pts = entry.get("points") if isinstance(entry, dict) else None
@@ -189,7 +232,7 @@ def auto_camera(track, lens_spec=None, frames=None, fill=0.72):
             continue
         for k in frames:
             if k < len(pts):
-                x, y, z = gnm_to_choreo_point(pts[k])
+                x, y, z = to_choreo_point(pts[k], camera_convention)
                 xs.append(x); ys.append(y); zs.append(z)
     if not xs:
         raise ValueError("track has no points to frame")
@@ -207,16 +250,18 @@ def auto_camera(track, lens_spec=None, frames=None, fill=0.72):
             "focus_m": None}
 
 
-def project_vertices(vertices, lens_spec=None, camera=None):
+def project_vertices(vertices, lens_spec=None, camera=None, camera_convention="legacy"):
     """GNM 월드 정점 목록 [(x,y,z), …] → 화면 좌표 [(px, py) | None, …] (1920×1080).
 
     engine.project() 를 정점마다 그대로 쓴다(실루엣용 — 37k 정점 ~0.12s).
+    camera_convention 은 project_track 과 같은 뜻.
     """
+    check_camera_convention(camera_convention)
     lens = engine.resolve_lens(lens_spec)
     cam = {**engine.DEFAULT_CAMERA, **(camera or {})}
     out = []
     for v in vertices:
-        proj = engine.project(gnm_to_choreo_point(v), lens, cam)
+        proj = engine.project(to_choreo_point(v, camera_convention), lens, cam)
         out.append(proj["screen"])
     return out
 
@@ -226,7 +271,7 @@ def project_vertices(vertices, lens_spec=None, camera=None):
 def _draw_cell(draw, track, frame_index, lens, cam, ox, oy, scale, *,
                width, height, silhouette=None, triangles=None,
                joint_radius=6.0, line_width=None, draw_links=True, label=True,
-               font=None, colors=None, entity="gnm"):
+               font=None, colors=None, entity="gnm", camera_convention="legacy"):
     """한 프레임을 (ox, oy) 에서 scale 배율(1920×1080 px 기준)로 그린다."""
     colors = colors or {}
     sil_fill = colors.get("silhouette", _SILHOUETTE)
@@ -237,7 +282,8 @@ def _draw_cell(draw, track, frame_index, lens, cam, ox, oy, scale, *,
 
     # 실루엣(선택): 전체 메시 정점 → 삼각형 채우기(또는 점).
     if silhouette is not None:
-        pts2d = project_vertices(silhouette, lens, cam)
+        pts2d = project_vertices(silhouette, lens, cam,
+                                 camera_convention=camera_convention)
         if triangles is not None:
             for tri in triangles:
                 a, b, c = pts2d[int(tri[0])], pts2d[int(tri[1])], pts2d[int(tri[2])]
@@ -255,7 +301,8 @@ def _draw_cell(draw, track, frame_index, lens, cam, ox, oy, scale, *,
                 x, y = ox + p[0] * scale, oy + p[1] * scale
                 draw.ellipse([x - r, y - r, x + r, y + r], fill=sil_fill)
 
-    sheet = project_track(track, lens, cam, frames=[frame_index], entity=entity)
+    sheet = project_track(track, lens, cam, frames=[frame_index], entity=entity,
+                          camera_convention=camera_convention)
     frame = sheet["frames"][0]
     nodes = frame["skeleton"]["nodes"]
     by_id = {n["id"]: n for n in nodes}
@@ -323,14 +370,16 @@ def _load_font(ImageFont, px):
 def render_frame_png(track, frame_index, out_path, *, lens_spec=None, camera=None,
                      width=960, height=540, silhouette=None, triangles=None,
                      joint_radius=6.0, line_width=None, draw_links=True,
-                     label=True, colors=None):
+                     label=True, colors=None, camera_convention="legacy"):
     """단일 프레임 포즈시트 PNG. 반환: out_path.
 
     track: gnm-pose-track/1. frame_index: 그릴 프레임.
     camera: None → `auto_camera(track, lens_spec, frames=[frame_index])`.
     silhouette: 그 프레임의 GNM 전체 메시 정점 목록(또는 {frame_index: 정점}).
     triangles: 메시 삼각형 인덱스 (74,000, 3). 없으면 실루엣은 점찍기.
+    camera_convention: "legacy"(기본) | "physical" — project_track 참고.
     """
+    check_camera_convention(camera_convention)
     Image, ImageDraw, ImageFont = _require_pil()
     _names, _parents, world, _fps, total = _track_parts(track)
     k = int(frame_index)
@@ -339,7 +388,8 @@ def render_frame_png(track, frame_index, out_path, *, lens_spec=None, camera=Non
     if lens_spec is None and track.get("lens"):
         lens_spec = track.get("lens")
     lens = engine.resolve_lens(lens_spec)
-    cam = camera or auto_camera(track, lens, frames=[k])
+    cam = camera or auto_camera(track, lens, frames=[k],
+                                camera_convention=camera_convention)
     cam = {**engine.DEFAULT_CAMERA, **cam}
     scale = width / float(engine.IMAGE_PX[0])
     img = Image.new("RGB", (int(width), int(height)),
@@ -350,7 +400,8 @@ def render_frame_png(track, frame_index, out_path, *, lens_spec=None, camera=Non
                width=width, height=height,
                silhouette=_silhouette_for(silhouette, k), triangles=triangles,
                joint_radius=joint_radius, line_width=line_width,
-               draw_links=draw_links, label=label, font=font, colors=colors)
+               draw_links=draw_links, label=label, font=font, colors=colors,
+               camera_convention=camera_convention)
     _ensure_parent(out_path)
     img.save(out_path)
     return str(out_path)
@@ -359,14 +410,17 @@ def render_frame_png(track, frame_index, out_path, *, lens_spec=None, camera=Non
 def render_pose_sheet(track, out_path, *, frames=None, count=4, cols=None,
                       cell_width=480, cell_height=270, lens_spec=None, camera=None,
                       silhouette=None, triangles=None, joint_radius=6.0,
-                      line_width=None, draw_links=True, label=True, colors=None):
+                      line_width=None, draw_links=True, label=True, colors=None,
+                      camera_convention="legacy"):
     """다중 키프레임 그리드 포즈시트 PNG. 반환: out_path.
 
     frames: 그릴 프레임 인덱스 목록. None → `pick_frames(frames, count)`.
     cols: 그리드 열 수. None → 4장 이하 2열, 그 이상 4열.
     silhouette: {frame_index: GNM 전체 메시 정점 목록} (선택).
     camera: None → 선택 프레임 전체를 담는 `auto_camera()`.
+    camera_convention: "legacy"(기본) | "physical" — project_track 참고.
     """
+    check_camera_convention(camera_convention)
     Image, ImageDraw, ImageFont = _require_pil()
     names, _parents, world, _fps, total = _track_parts(track)
     if frames is None:
@@ -386,7 +440,8 @@ def render_pose_sheet(track, out_path, *, frames=None, count=4, cols=None,
     if lens_spec is None and track.get("lens"):
         lens_spec = track.get("lens")
     lens = engine.resolve_lens(lens_spec)
-    cam = camera or auto_camera(track, lens, frames=frames)
+    cam = camera or auto_camera(track, lens, frames=frames,
+                                camera_convention=camera_convention)
     cam = {**engine.DEFAULT_CAMERA, **cam}
     scale = cell_width / float(engine.IMAGE_PX[0])
     sheet_w = int(cols * cell_width)
@@ -404,7 +459,8 @@ def render_pose_sheet(track, out_path, *, frames=None, count=4, cols=None,
                    width=sheet_w, height=sheet_h,
                    silhouette=_silhouette_for(silhouette, k), triangles=triangles,
                    joint_radius=joint_radius, line_width=line_width,
-                   draw_links=draw_links, label=label, font=font, colors=colors)
+                   draw_links=draw_links, label=label, font=font, colors=colors,
+                   camera_convention=camera_convention)
     _ensure_parent(out_path)
     img.save(out_path)
     return str(out_path)
