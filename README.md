@@ -28,13 +28,14 @@ python3 test_motion_chain.py  # 운동 사슬·동작 분해·프리비즈→키
 python3 test_gnm_bridge.py     # GNM 선택 모듈(gnm_bridge·pose_sheet·link_peaks) 테스트 — stdlib 17건 + GNM 통합(환경 있을 때)
 python3 test_controlnet_export.py  # ControlNet 가이드(OpenPose·Depth·Normal·Silhouette·ID 마스크·칼날 Z-버퍼) 테스트 (vendor 불필요, Pillow/NumPy 선택)
 python3 test_previz_bundle.py   # 무상태 3D 프리비즈 번들(choreo_previz_bundle) 테스트
+python3 test_world_loop.py      # 멀티샷 월드 상태 루프·연출조건 프리셋(choreo_world_loop_validate) 테스트
 python3 test_previz_3d.py       # BVH 출력(네이티브 회전 채널 포함) 테스트
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 (server.py가 vendor 경로를 스스로 추가하므로 PYTHONPATH 불필요).
 
-## 도구 12개
+## 도구 13개
 
 | 도구 | 인자 | 역할 |
 |---|---|---|
@@ -50,8 +51,9 @@ MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 | `action_blocking_lint` | `text`, `declaration`, `cast_names` | 액션 블로킹 산문 스캔(`blocking_prompt_*`) + 구조 선언 `validate_blocking` |
 | `action_blocking_compile` | `declaration` | `blocking-compile/1` 프롬프트 조각·손실 기록 |
 | `choreo_previz_bundle` | `spec`, `out_dir`, `passes`, `camera_convention`, `width`, `height`, `format`, `occlusion_margin_m` | 무상태 3D 프리비즈 번들 — ControlNet 가이드 PNG(OpenPose·Depth·Normal·ID 마스크·blade) + BVH + 매니페스트 |
+| `choreo_world_loop_validate` | `spec`, `preset` | 무상태 멀티샷 월드 상태 루프·교전 공간 검증 — 샷 경계 상태 자동 결합, 선택형 연출조건 프리셋(미선택 시 `awaiting_selection` 제안), `beats`·`clip_gate_cards` 반환 |
 
-벡터 층 도구 4개·액션 블로킹 도구 2개는 2026-12-19에, `choreo_previz_bundle`은 2026-12-24에 추가됐다 — 아래 각 절 참고.
+벡터 층 도구 4개·액션 블로킹 도구 2개는 2026-12-19에, `choreo_previz_bundle`·`choreo_world_loop_validate`는 2026-12-24에 추가됐다 — 아래 각 절 참고.
 
 ## DSL 부분집합 (실제 파싱되는 것만)
 
@@ -978,6 +980,27 @@ ControlNet 가이드 PNG 세트와 BVH를 쓰고 매니페스트(`choreo-previz-
 - 선택 의존성(Pillow/NumPy)이 없으면 해당 PNG 패스를 `skipped`에 사유와 함께 적고 계속한다(예외로 죽지 않음).
 - MCP 인자: `spec`, `out_dir`, `passes`, `camera_convention`(기본 `physical`), `width`, `height`, `format`(기본 `coco18`),
   `occlusion_margin_m`(기본 0.12).
+
+## 멀티샷 월드 상태 루프 (world_loop.py · `choreo_world_loop_validate`, 2026-12-24)
+
+한 컷에 20명이 아니라 **여러 샷을 트래킹해 시나리오 루프로 결합**하는 순수 stdlib 모듈. 무상태 MCP 도구로,
+Shot N 의 end-state 가 Shot N+1 의 start-state 로 자동 바인딩된다(쓰러진 적 down 유지·흉터/파편 유지·예비대가 빈 슬롯 충원·
+이동 한계 `CONTINUITY_TELEPORT`). 관절 각 클램프 없음.
+
+- **연출조건은 선택형 프리셋**이다(전역 강제 아님): `duel_1v1`(동시 1/전경 1) · `alley_bottleneck`(폭 3.0m·동시 8명·45° 섹터·전경 3명) ·
+  `open_brawl`(벽 없음·8·5) · `unrestricted`(상한/벽 없음 — 판타지·무쌍; 연속성은 검증) + `custom`(필드 직접 지정) · 별칭 `none`=`unrestricted`.
+  `ShotStep.preset` 으로 샷마다 바꿀 수 있다.
+- **제안 → 선택**: `preset` 미지정이면 상한/벽을 강제하지 않고 `status: "awaiting_selection"` + `proposal`
+  (`suggested`, `reason`, `options`: 4개 프리셋 + `recommended`)을 돌려준다. `suggest_directing_preset(enemy_count,
+  terrain_width_m, stylized)` 로 먼저 제안만 받을 수도 있다.
+- 스펙: `{"preset"?, "protagonist"? | "initial_state"?, "enemies"?, "reserve_enemy_ids"?, "terrain_width_m"?,
+  "stylized"?, "shots": [{"shot_id", "duration_s", "events", "preset"?, "chokepoint"?}]}`. 이벤트: `move`·`hit`·`defeat`·
+  `enter`·`mark`·`plant`·`payoff`·`stillness`·`ending_hook`·`phase_shift`·`escalation`·`aftermath`·`revive`.
+- 검증 코드: `SECTOR_CAP_EXCEEDED` · `FRONT_ACTIVE_CAP_EXCEEDED` · `CHOKEPOINT_OUT_OF_BOUNDS` ·
+  `CONTINUITY_TELEPORT` · `DEAD_ENTITY_ACTED` (+ `ESCALATION_REGRESSION`, `PHASE_SHIFT_WITHOUT_STEP` 등).
+- 내보내기: `WorldLoop.to_story_contract_beats()` → `story-integrity.check_beat_contract(beats)` 호환 비트
+  (카메라·hex·dB·Hz 없음), `to_clip_gate_cards()` → `prev_end_state`/`start_state`/`active_enemy_count`/`ending_hook`/`scars_carried`.
+- MCP 인자: `spec`(JSON 문자열), `preset`(빈 문자열 = 미선택 → 제안).
 
 ## BVH 출력 (previz_3d.py, 2026-12-24)
 

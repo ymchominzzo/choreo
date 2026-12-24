@@ -8,6 +8,7 @@ from engine import parse, evaluate, build_frames, build_previz, check as engine_
 import vector_layers as _vector_layers
 import action_blocking as _action_blocking
 import previz_bundle as _previz_bundle
+import world_loop as _world_loop
 
 mcp = MCPServer("choreo")
 state = {"dsl": None, "result": None, "snapshots": {}}
@@ -249,6 +250,34 @@ def choreo_previz_bundle(spec: str = "", out_dir: str = "", passes: str = "",
         return json.dumps(manifest, ensure_ascii=False)
     except Exception as ex:
         return json.dumps({"schema": _previz_bundle.BUNDLE_SCHEMA, "ok": False,
+                           "error": str(ex)}, ensure_ascii=False)
+
+# --- stateless multi-shot world-state loop & chokepoint validator, 2026-12-24 ---
+
+@mcp.tool()
+def choreo_world_loop_validate(spec: str = "", preset: str = "") -> str:
+    """Stateless multi-shot world-state loop & chokepoint validator (does not
+    read or change committed state).
+    spec: JSON {"preset"?, "protagonist"?/"initial_state"?, "enemies"?,
+    "reserve_enemy_ids"?, "terrain_width_m"?, "stylized"?, "shots": [
+    {"shot_id", "duration_s", "events": [...], "preset"?, "chokepoint"?}]}.
+    preset: directing-condition preset (duel_1v1 | alley_bottleneck |
+    open_brawl | unrestricted | custom; alias none=unrestricted). Empty/None =
+    no selection yet -> status "awaiting_selection" with proposal (suggested,
+    reason, options) and NO cap/wall enforcement (continuity still checked).
+    Shots carry end-state into the next shot automatically; returns JSON:
+    status, passed, selected_preset, proposal/options, violations, shots,
+    beats (story-integrity check_beat_contract-compatible), clip_gate_cards,
+    final_state."""
+    try:
+        obj = json.loads(spec) if spec and str(spec).strip() else None
+        if not isinstance(obj, dict):
+            raise ValueError("spec must be a JSON object")
+        out = _world_loop.run_world_loop_spec(
+            obj, preset=(str(preset).strip() or None) if preset else None)
+        return json.dumps(out, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"schema": _world_loop.LOOP_SCHEMA, "ok": False,
                            "error": str(ex)}, ensure_ascii=False)
 
 if __name__ == "__main__":
