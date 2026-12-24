@@ -38,6 +38,8 @@
 | `gnm_to_choreo_point(p)` / `gnm_to_choreo_points(ps)` / `gnm_to_choreo_array(a)` | (x,y,z) → (−x, y, −z) |
 | `choreo_to_gnm_point(p)` / `choreo_to_gnm_points(ps)` | 역변환(같은 180° 요 회전) |
 | `local_angular_speeds(rotations, fps)` | 자기 채널 각속도 (T, 64) rad/s |
+| `local_world_rotation_matrices(skeleton, rotations)` | 입력 (…, J, 3) axis-angle → (local, world) 회전행렬 (…, J, 3, 3), GNM 월드 축 |
+| `rotation_matrices_to_quaternions(m)` / `quaternions_to_rotation_matrices(q)` | (…, 3, 3) ↔ (…, 4) 단위 쿼터니언 `[x, y, z, w]` (Hamilton) |
 | `default_links(side="left", blade_length_m=0.9, blade_aim=None)` | 4링크 채널 관절 + 대표점 규칙 |
 | `fk_track(skeleton, rotations, identity=None, translation=None, fps=30.0, links=None)` | `gnm-pose-track/1` dict |
 | `save_track(track, path)` / `load_track(path)` | JSON 입출력 (stdlib) |
@@ -62,6 +64,10 @@
  "joint_names": ["hips", "…64"], "joint_parents": [-1, 0, "…64 (root -1)"],
  "world_joints": [[[x, y, z], "…64"], "…T"],          // GNM 월드 m (+x 왼쪽·+y 위·+z 정면)
  "local_angular_speeds": [[s, "…64"], "…T"],            // rad/s, 자기 채널 로컬 회전 각속도
+ "rotation_channels": {"local": "local_rotations_xyzw", "world": "world_rotations_xyzw",
+                       "quaternion_order": "xyzw", "convention": "world_aligned_local"},
+ "local_rotations_xyzw": [[[x, y, z, w], "…64"], "…T"], // 관절 로컬 회전 (부모 기준)
+ "world_rotations_xyzw": [[[x, y, z, w], "…64"], "…T"], // 관절 월드 회전 W_j
  "links": {"pelvis": {"channels": ["hips"], "point": {"kind": "joint", "joint": "hips"},
                       "points": [[x, y, z], "…T"]},
            "shoulders": {"channels": ["left_shoulder", "right_shoulder"], "point": {"kind": "midpoint", "joints": ["…"]}, "points": []},
@@ -72,9 +78,21 @@
 - `local_angular_speeds[k][j]`: 관절 j 입력 회전(axis-angle)이 만드는 로컬 회전행렬 R_j(t) 의
   이웃 프레임 간 측지 각 / Δt. 내부 프레임는 중심차분 `angle(R_{k-1}^T R_{k+1})/(2/fps)`, 양끝은
   한쪽차분, 각은 `atan2(||vee(rel−rel^T)||/2, (tr−1)/2)` 로 계산한다. 부모 회전·루트 위치 불포함.
+- **회전 채널 (2026-12-24 추가, 선택 필드 — 기존 필드는 그대로)**: `local_rotations_xyzw` 와
+  `world_rotations_xyzw` 는 T×64×4 단위 쿼터니언 `[x, y, z, w]`(Hamilton, glTF 순서, q 와 −q 는
+  같은 회전)다. 관례 이름 `world_aligned_local`: 회전행렬은 GNM 월드(레스트) 좌표축 기준이고
+  `W_j = W_parent · R(local_j)` (루트는 `W_root = R(local_root)`), 레스트 포즈(입력 회전 전부 0)
+  에서 `W_j = I`. bone_aligned 입력 r_bone 은 FK 와 같은 식 `r_world = B_j r_bone` 으로 옮긴 뒤
+  지수사상한다. 입력 회전을 클램프 없이 그대로 옮기고 소수 8자리로 반올림한다.
+  위치만으로는 알 수 없는 뼈축 둘레 트위스트(roll)가 여기에 남는다 — `previz_3d.export_bvh()`
+  가 이 채널을 BVH 오일러로 직접 옵기고, 채널이 없는 예전 트랙만 위치에서 최단호(swing)로
+  복원한다(`rotation_source`: `native_local_rotations` | `reconstructed_from_positions`).
+  bone_aligned 에서 팔·다리 관절의 자식 뼈 방향은 로컬 축 2 와 나란하다(실측: left_arm·
+  left_elbow·right_elbow·left_hand_middle_1 = ±e2) — 로컬 축 2 둘레 회전이 뼈축 롤이다.
 - `links[link].points`: 월드 대표점(GNM 월드). blade_tip 은 가상 칼끝
   `hand + length_m × unit(aim − hand)` — GNM 에 무기가 없어 그립·칼날 길이는 선언값(기본 0.9m 가정).
-- `world_joints` 는 소수 6자리, `local_angular_speeds` 는 4자리로 반올림한 순수 JSON 숫자다.
+- `world_joints` 는 소수 6자리, `local_angular_speeds` 는 4자리, 회전 쿼터니언은 8자리로
+  반올림한 순수 JSON 숫자다.
 
 ## `motion_chain.link_peaks(track, mapping=None)` (stdlib)
 
@@ -143,7 +161,7 @@
 
 ## 테스트
 
-- `test_gnm_bridge.py` — stdlib 17건 + GNM 통합 3건(+ 위임 1건).
+- `test_gnm_bridge.py` — stdlib 17건 + numpy 쿼터니언 도우미 1건 + GNM 통합 4건(+ 위임 1건).
   - `python3 test_gnm_bridge.py`: stdlib 만(통합 skipped).
   - `python3 -S test_gnm_bridge.py`: site-packages 없이(stdlib 전용 확인).
   - `GNM_CACHE_DIR=<cache> CHOREO_GNM_PYTHON=<venv python> python3 test_gnm_bridge.py`: 통합을 venv 로 위임.
@@ -152,7 +170,8 @@
 ## 한계
 
 - GNM Body 는 2026-12-21 공개 프리뷰 — API·모델 파일 버전이 바뀔 수 있다.
-- 포즈 보정(pose correctives) 없음 → 과굽힘·비틀림에서 LBS 부피 손실·자기교차 가능.
+- 포즈 보정(pose correctives) 없음 → 과굽힘·비틀림에서 LBS 부피 손실·자기교차 가능. 회전
+  채널은 입력 회전을 그대로 보존할 뿐 제한하지 않는다(관절 한계값 없음).
 - 관절 한계값 데이터 없음 → 한계표는 별도 정의 필요.
 - 영상→Body 포즈 추정기 없음(prediction 은 Head 전용) → 포즈 벡터는 직접 저작하거나 외부 피팅.
 - `blade_tip` 길이 0.9m, shoulders 채널 [left, right], 채널 직교 합 규칙, `auto_camera` fill 0.72,

@@ -120,6 +120,31 @@ class TestPrevizBundleCore(unittest.TestCase):
             self.assertGreater(os.path.getsize(m["files"]["blade_layer"][0]), 100)
         self.assertGreater(m["occlusion_stats"]["blade"]["pixels_total"], 0)
 
+    def test_bvh_rotation_source_native_vs_fallback(self):
+        native = t3.make_twist_track(rolls=(0.0, 60.0))
+        legacy = t3.make_sway_track(frames=2)
+        spec = {"entities": [{"name": "Roll", "track": native},
+                             {"name": "Old", "track": legacy}], "frames": [0]}
+        m = pb.build_previz_bundle(spec, self.out, passes=["bvh"])
+        self.assertEqual(m["frame_count"], 1)
+        self.assertEqual([i["entity"] for i in m["files"]["bvh"]], ["Roll", "Old"])
+        src = {i["entity"]: i["rotation_source"] for i in m["files"]["bvh"]}
+        self.assertEqual(src, {"Roll": "native_local_rotations",
+                               "Old": "reconstructed_from_positions"})
+        # 네이티브 회전 채널이 있으면 BVH 에 60° 뼈축 롤이 살아 있다 (physical: −60°)
+        text = Path(m["files"]["bvh"][0]["path"]).read_text(encoding="utf-8")
+        parsed = t3.parse_bvh(text)
+        world = t3.evaluate_bvh_world(parsed)
+        bidx = {j["name"]: i for i, j in enumerate(parsed["joints"])}
+        self.assertAlmostEqual(
+            t3._twist_deg(world[1][1][bidx["forearm"]], t3.TWIST_BONE_AXIS),
+            -60.0, places=3)
+        # 폴백 트랙(회전 채널 없음)은 항상 유한한 값으로 떨어지고 메타데이터가 폴백이다
+        old = t3.parse_bvh(Path(m["files"]["bvh"][1]["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(src["Old"], "reconstructed_from_positions")
+        for row in old["rows"]:
+            self.assertTrue(all(math.isfinite(v) for v in row))
+
     def test_bvh_only_and_pass_normalization(self):
         spec = make_scene_spec([0])
         m = pb.build_previz_bundle(spec, self.out, passes=["bvh"])

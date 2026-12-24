@@ -516,6 +516,39 @@ class TestMissingDependencies(unittest.TestCase):
 
 
 # ------------------------------------------------------------ GNM integration
+@unittest.skipUnless(HAS_NUMPY, "requires numpy")
+class TestQuaternionHelpers(unittest.TestCase):
+    def test_rotation_matrix_quaternion_roundtrip(self):
+        import numpy as np
+
+        def axis_angle_matrix(axis, rad):
+            a = np.asarray(axis, dtype=np.float64)
+            a = a / np.linalg.norm(a)
+            k = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+            return np.eye(3) + math.sin(rad) * k + (1.0 - math.cos(rad)) * (k @ k)
+
+        mats = np.stack([axis_angle_matrix(ax, math.radians(deg))
+                         for ax in ([0, 1, 0], [1, 0, 0], [0, 0, 1], [1, 2, 3],
+                                    [-2, 1, 0.5], [0.3, -0.7, 0.2])
+                         for deg in (0.0, 30.0, 90.0, 179.0, -60.0)])
+        q = gb.rotation_matrices_to_quaternions(mats)
+        self.assertEqual(q.shape, (30, 4))
+        np.testing.assert_allclose(np.linalg.norm(q, axis=-1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(gb.quaternions_to_rotation_matrices(q), mats, atol=1e-12)
+        np.testing.assert_allclose(gb.rotation_matrices_to_quaternions(np.eye(3)),
+                                   [0.0, 0.0, 0.0, 1.0], atol=1e-15)
+        # q 와 −q 는 같은 회전
+        np.testing.assert_allclose(gb.quaternions_to_rotation_matrices(-q), mats, atol=1e-12)
+        with self.assertRaises(ValueError):
+            gb.rotation_matrices_to_quaternions(np.zeros((2, 2)))
+        with self.assertRaises(ValueError):
+            gb.quaternions_to_rotation_matrices(np.zeros(3))
+        with self.assertRaises(ValueError):
+            gb.quaternions_to_rotation_matrices(np.zeros(4))
+        with self.assertRaises(ValueError):
+            gb.quaternions_to_rotation_matrices(np.array([float("nan"), 0.0, 0.0, 1.0]))
+
+
 # Runs only with numpy + google-gnm (+ the gnm_body.npz weights). Verified
 # values (2026-12-22 feasibility report, 60fps 0.50s left diagonal slash):
 #   pelvis 0.100 < shoulders 0.183 < arm 0.283 < blade_tip 0.317 s
@@ -767,6 +800,126 @@ class TestGNMIntegration(unittest.TestCase):
                                        1000)
 
 
+    def test_04_rotation_channels_and_bone_axis_twist(self):
+        import numpy as np
+        import previz_3d as p3
+        import test_previz_3d as tp3
+        sk = self.sk
+        idx = {name: i for i, name in enumerate(sk.joint_names)}
+        parents = np.asarray(sk.joint_parents)
+
+        # 1) 베기 트랙: 모든 프레임·관절에 단위 쿼터니언 로컬/월드 회전 채널
+        track = gb.fk_track(sk, self.R, fps=SLASH_FPS)
+        for field in ("local_rotations_xyzw", "world_rotations_xyzw"):
+            self.assertEqual(np.asarray(track[field]).shape, (31, 64, 4))
+        self.assertEqual(track["rotation_channels"],
+                         {"local": "local_rotations_xyzw",
+                          "world": "world_rotations_xyzw",
+                          "quaternion_order": "xyzw",
+                          "convention": "world_aligned_local"})
+        self.assertEqual(gb.ROTATION_CHANNEL_CONVENTION, "world_aligned_local")
+        loc = np.asarray(track["local_rotations_xyzw"], dtype=np.float64)
+        wor = np.asarray(track["world_rotations_xyzw"], dtype=np.float64)
+        np.testing.assert_allclose(np.linalg.norm(loc, axis=-1), 1.0, atol=1e-6)
+        np.testing.assert_allclose(np.linalg.norm(wor, axis=-1), 1.0, atol=1e-6)
+        lm = gb.quaternions_to_rotation_matrices(loc)
+        wm = gb.quaternions_to_rotation_matrices(wor)
+        eye = np.broadcast_to(np.eye(3), lm.shape)
+        np.testing.assert_allclose(lm @ np.swapaxes(lm, -1, -2), eye, atol=1e-6)
+        np.testing.assert_allclose(wm @ np.swapaxes(wm, -1, -2), eye, atol=1e-6)
+        np.testing.assert_allclose(np.linalg.det(lm), 1.0, atol=1e-6)
+        np.testing.assert_allclose(np.linalg.det(wm), 1.0, atol=1e-6)
+        # W_j = W_parent · L_j (루트는 L_root) · FK 변환행렬의 3×3 회전과 일치
+        for j in range(1, sk.num_joints):
+            p = int(parents[j])
+            np.testing.assert_allclose(wm[:, j], wm[:, p] @ lm[:, j], atol=1e-6)
+        tf = sk.fk_transforms(self.R)
+        np.testing.assert_allclose(wm, np.asarray(tf[..., :3, :3], dtype=np.float64),
+                                   atol=1e-5)
+        # 기존 필드는 그대로 (하위 호환)
+        for field in ("world_joints", "local_angular_speeds", "links", "joint_names",
+                      "joint_parents", "rotation_frame", "fps", "frames"):
+            self.assertIn(field, track)
+        json.dumps(track)                      # 순수 JSON
+        with tempfile.TemporaryDirectory() as td:
+            gb.save_track(track, os.path.join(td, "rot_track.json"))
+
+        # 2) 뼈축 롤: 왼팔꿈치(left_elbow)를 뼈축(로컬 축 2) 둘레로 0 → 30 → 60° 비튼다
+        elbow = idx["left_elbow"]
+        hand = idx["left_hand"]
+        bone_axis = np.asarray(gb.local_axis_world_direction(sk, "left_elbow", 2),
+                               dtype=np.float64)
+        bone_axis = bone_axis / np.linalg.norm(bone_axis)
+        bind = np.asarray(sk.bind_joints(None), dtype=np.float64)
+        bone_dir = bind[hand] - bind[elbow]
+        bone_dir = bone_dir / np.linalg.norm(bone_dir)
+        self.assertGreater(abs(float(np.dot(bone_axis, bone_dir))), 0.999)  # 축 = 뼈 방향
+        rolls = (0.0, 30.0, 60.0)
+        R = np.zeros((len(rolls), sk.num_joints, 3), dtype=np.float32)
+        for k, deg in enumerate(rolls):
+            R[k, elbow] = gb.world_axis_to_bone_aligned(
+                sk, "left_elbow", bone_axis, np.deg2rad(deg))
+        base = gb.fk_track(sk, np.zeros_like(R), fps=30.0)
+        twist = gb.fk_track(sk, R, fps=30.0)
+
+        # 뼈 끝(자식 손) 위치는 비틀어도 그대로 — 위치만으로는 롤이 안 보인다
+        w0 = np.asarray(base["world_joints"], dtype=np.float64)
+        wt = np.asarray(twist["world_joints"], dtype=np.float64)
+        np.testing.assert_allclose(wt[:, hand], w0[:, hand], atol=2e-5)
+        children = {}
+        for j, p in enumerate(parents):
+            if p >= 0:
+                children.setdefault(int(p), []).append(j)
+        moved, stack = set(), [hand]
+        while stack:
+            for c in children.get(stack.pop(), []):
+                moved.add(c)
+                stack.append(c)
+        unchanged = [j for j in range(sk.num_joints) if j not in moved]
+        np.testing.assert_allclose(wt[:, unchanged], w0[:, unchanged], atol=2e-5)
+        # 손 자손(손가락)은 실제로 돌아간다 — 회전은 일어났다
+        self.assertGreater(float(np.abs(wt[2, sorted(moved)] - w0[2, sorted(moved)]).max()),
+                           0.005)
+
+        # 로컬 쿼터니언이 정확히 60° 뼈축 트위스트다 (swing-twist twist 성분)
+        q_elbow = np.asarray(twist["local_rotations_xyzw"], dtype=np.float64)[:, elbow]
+        q_hand = np.asarray(twist["local_rotations_xyzw"], dtype=np.float64)[:, hand]
+        for k, deg in enumerate(rolls):
+            tw = 2.0 * math.atan2(float(np.dot(q_elbow[k, :3], bone_axis)),
+                                  float(q_elbow[k, 3]))
+            self.assertAlmostEqual(math.degrees(tw), deg, places=3)
+        np.testing.assert_allclose(q_hand[:, :3], 0.0, atol=1e-7)   # 손 로컬은 단위
+        wq = np.asarray(twist["world_rotations_xyzw"], dtype=np.float64)
+        tw_hand = 2.0 * math.atan2(float(np.dot(wq[2, hand, :3], bone_axis)),
+                                   float(wq[2, hand, 3]))
+        self.assertAlmostEqual(math.degrees(tw_hand), 60.0, places=3)
+        # 자기 채널 각속도도 이 비틀림을 본다: 30°(π/6 rad) / (1/30 s) = 15.708 rad/s
+        self.assertAlmostEqual(twist["local_angular_speeds"][1][elbow],
+                               math.radians(30.0) * 30.0, places=2)
+
+        # 3) BVH 로 옮기면 롤이 살아 있다 vs 위치 복원 폴백은 팔꿈치 롤 0
+        pos_only = {k: v for k, v in twist.items()
+                    if k not in ("local_rotations_xyzw", "world_rotations_xyzw",
+                                 "rotation_channels")}
+        info_native = p3.export_bvh_info(twist, camera_convention="physical")
+        info_fallback = p3.export_bvh_info(pos_only, camera_convention="physical")
+        self.assertEqual(info_native["rotation_source"], "native_local_rotations")
+        self.assertEqual(info_fallback["rotation_source"], "reconstructed_from_positions")
+
+        def elbow_twist_deg(bvh_text):
+            parsed = tp3.parse_bvh(bvh_text)
+            world = tp3.evaluate_bvh_world(parsed)
+            bidx = {j["name"]: i for i, j in enumerate(parsed["joints"])}
+            # physical 월드에서 뼈 방향은 M·bone_axis (M = diag(1,1,-1))
+            phys_axis = (bone_axis[0], bone_axis[1], -bone_axis[2])
+            return tp3._twist_deg(world[2][1][bidx["left_elbow"]], phys_axis)
+
+        native_tw = elbow_twist_deg(info_native["bvh"])
+        fallback_tw = elbow_twist_deg(info_fallback["bvh"])
+        self.assertAlmostEqual(native_tw, -60.0, delta=0.05)   # 반사(physical)로 각 부호 반전
+        self.assertAlmostEqual(fallback_tw, 0.0, delta=0.05)   # 폴백은 트위스트 상실
+
+
 @unittest.skipIf(HAS_GNM or not CHOREO_GNM_PYTHON,
                  "delegates GNM integration to CHOREO_GNM_PYTHON "
                  "(an interpreter with numpy + google-gnm)")
@@ -787,6 +940,6 @@ if __name__ == "__main__":
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestGNMIntegration)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         ok = (result.wasSuccessful() and not result.skipped
-              and result.testsRun == 3)
+              and result.testsRun == 4)
         sys.exit(0 if ok else 1)
     unittest.main(verbosity=2)

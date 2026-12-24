@@ -18,10 +18,31 @@ GNM 산출물을 소비하는 브리지이며 GNM 코드·가중치를 재배포
           ▼
     gnm-pose-track/1 JSON dict
       {schema, coordinate_frame, rotation_frame, fps, frames,
-       joint_names, joint_parents, world_joints, local_angular_speeds, links}
+       joint_names, joint_parents, world_joints, local_angular_speeds,
+       rotation_channels, local_rotations_xyzw, world_rotations_xyzw, links}
           ├─ motion_chain.link_peaks(track)  → {pelvis, shoulders, arm, blade_tip: t}
           │      → validate_motion_chain / compile_motion_chain (기존, stdlib)
-          └─ pose_sheet.project_track / render_*  → 2D nodes/edges + 포즈시트 PNG
+          ├─ pose_sheet.project_track / render_*  → 2D nodes/edges + 포즈시트 PNG
+          └─ previz_3d.export_bvh(track)  → BVH (로컬 회전 채널을 그대로 오일러로)
+
+회전 채널(2026-12-24 추가, 선택 필드 — 기존 필드는 그대로다)::
+
+    local_rotations_xyzw[T][J][4]  관절 로컬 회전 (부모 기준) 단위 쿼터니언 [x, y, z, w]
+    world_rotations_xyzw[T][J][4]  관절 월드 회전 W_j = W_parent · R(local_j)
+
+- 관례 이름 `world_aligned_local`: 로컬 회전행렬은 GNM 월드(레스트) 좌표축 기준이고
+  `W_j = W_parent · R_local_j`, 루트는 `W_root = R_local_root`, 레스트 포즈(입력 회전 전부 0)
+  에서 `W_j = I` 다. bone_aligned 입력 r_bone 은 FK 와 같은 식 `r_world = B_j r_bone` 으로
+  옮긴 뒤 지수사상한다. 쿼터니언은 Hamilton `[x, y, z, w]`(glTF 순서), `R(q)` 는 같은 회전을
+  벡터에 적용한다(q 와 −q 는 같은 회전).
+- 위치만으로는 뼈축 둘레 **트위스트(roll)** 를 복원할 수 없다(같은 자식 위치를 만드는
+  회전이 1자유도 남는다). 그래서 fk_track 이 실제 로컬 회전을 함께 내보낸다 — previz_3d 의
+  BVH 는 이 채널이 있으면 그대로 쓰고, 없는 예전 트랙만 위치에서 최단호(swing)로 복원한다.
+- 관절 한계값·물리 제약 클램프는 넣지 않는다(입력 회전을 그대로 보존한다).
+- bone_aligned 에서 팔·다리 관절의 자식 뼈 방향은 로컬 축 2 와 나란하다(실측: left_arm·
+  left_elbow·right_elbow·left_hand_middle_1 = ±e2). 따라서 로컬 축 2 둘레 회전이
+  뼈축 비틀림(roll)이고, `world_axis_to_bone_aligned(sk, joint, local_axis_world_direction(sk, joint, 2), θ)`
+  가 그 회전 벡터다.
 
 설치 (NumPy-only, TensorFlow 불필요)::
 
@@ -63,6 +84,9 @@ __all__ = [
     "load_full_model", "posed_vertices",
     "world_axis_to_bone_aligned", "bone_aligned_to_world_aligned",
     "world_aligned_to_bone_aligned", "local_axis_world_direction",
+    "local_world_rotation_matrices",
+    "rotation_matrices_to_quaternions", "quaternions_to_rotation_matrices",
+    "ROTATION_CHANNEL_CONVENTION",
     "gnm_to_choreo_point", "gnm_to_choreo_points", "gnm_to_choreo_array",
     "choreo_to_gnm_point", "choreo_to_gnm_points",
     "local_angular_speeds", "default_links", "fk_track",
@@ -70,6 +94,11 @@ __all__ = [
 ]
 
 TRACK_SCHEMA = "gnm-pose-track/1"
+
+# 회전 채널 관례 이름 — `local_rotations_xyzw`/`world_rotations_xyzw` 의 의미.
+# world_aligned_local: W_j = W_parent · R(local_j) (루트 W_root = R(local_root)),
+# 회전행렬은 GNM 월드(레스트) 축 기준, 쿼터니언은 [x, y, z, w] 단위 쿼터니언.
+ROTATION_CHANNEL_CONVENTION = "world_aligned_local"
 
 # gnm_body.npz 에서 스켈레톤 FK 에 필요한 7키 (0.74MB). 전체 npz 는 78.7MB 이고
 # 압축 해제 시 372.6MB(vertex_identity_basis·expression_basis 가 대부분)다.
@@ -503,6 +532,110 @@ def world_aligned_to_bone_aligned(skeleton, rotations):
     return _as_skeleton(skeleton).world_aligned_to_bone_aligned_rotations(rotations)
 
 
+# --------------------------------------------------------- rotation channels
+def local_world_rotation_matrices(skeleton, rotations):
+    """입력 회전 (…, J, 3) axis-angle → (local, world) 회전행렬 (…, J, 3, 3) float64.
+
+    FK(`Skeleton.fk_transforms`) 와 같은 식을 쓴다: bone_aligned 입력이면 먼저
+    `r_world = B_j r_bone` 으로 옮기고 지수사상한다. `world[j] = W_parent · local[j]`
+    (루트는 `local[0] = world[0]`), 모든 로컬 회전이 0 이면 `world[j] = I` 다.
+    관절 한계·클램프 없이 입력 회전을 그대로 반영한다.
+    """
+    np = _require_numpy()
+    gnm_common = _require_gnm_common()
+    sk = _as_skeleton(skeleton)
+    R = np.asarray(rotations, dtype=np.float64)
+    if R.ndim < 2 or R.shape[-2:] != (sk.num_joints, 3):
+        raise ValueError(
+            f"rotations must have shape (..., {sk.num_joints}, 3), got {R.shape}")
+    if not np.isfinite(R).all():
+        raise ValueError("rotations must be finite numbers")
+    if sk.rotation_frame == "bone_aligned":
+        R = sk.bone_aligned_to_world_rotations(R)
+    local = np.asarray(gnm_common.axis_angle_to_rotation_matrix(R), dtype=np.float64)
+    world = np.empty_like(local)
+    for j in range(sk.num_joints):
+        p = int(sk.joint_parents[j])
+        if j == 0 or p < 0:
+            world[..., j, :, :] = local[..., j, :, :]
+        else:
+            world[..., j, :, :] = world[..., p, :, :] @ local[..., j, :, :]
+    return local, world
+
+
+def rotation_matrices_to_quaternions(matrices):
+    """(…, 3, 3) 회전행렬 → 단위 쿼터니언 (…, 4) `[x, y, z, w]` (Hamilton, glTF 순서).
+
+    Shepperd 방법(대각합/대각 최댓값으로 분기)으로 수치 안정하게 계산하고, 마지막에
+    정규화한다. `quaternions_to_rotation_matrices` 의 역이다(q 와 −q 는 같은 회전).
+    """
+    np = _require_numpy()
+    m = np.asarray(matrices, dtype=np.float64)
+    if m.ndim < 2 or m.shape[-2:] != (3, 3):
+        raise ValueError(f"matrices must have shape (..., 3, 3), got {m.shape}")
+    shape = m.shape[:-2]
+    flat = m.reshape(-1, 3, 3)
+    out = np.empty((flat.shape[0], 4), dtype=np.float64)
+    for i in range(flat.shape[0]):
+        a = flat[i]
+        t = a[0, 0] + a[1, 1] + a[2, 2]
+        if t > 0.0:
+            s = math.sqrt(t + 1.0) * 2.0                      # s = 4w
+            w = 0.25 * s
+            x = (a[2, 1] - a[1, 2]) / s
+            y = (a[0, 2] - a[2, 0]) / s
+            z = (a[1, 0] - a[0, 1]) / s
+        elif a[0, 0] >= a[1, 1] and a[0, 0] >= a[2, 2]:
+            s = math.sqrt(1.0 + a[0, 0] - a[1, 1] - a[2, 2]) * 2.0   # s = 4x
+            w = (a[2, 1] - a[1, 2]) / s
+            x = 0.25 * s
+            y = (a[0, 1] + a[1, 0]) / s
+            z = (a[0, 2] + a[2, 0]) / s
+        elif a[1, 1] >= a[2, 2]:
+            s = math.sqrt(1.0 + a[1, 1] - a[0, 0] - a[2, 2]) * 2.0   # s = 4y
+            w = (a[0, 2] - a[2, 0]) / s
+            x = (a[0, 1] + a[1, 0]) / s
+            y = 0.25 * s
+            z = (a[1, 2] + a[2, 1]) / s
+        else:
+            s = math.sqrt(1.0 + a[2, 2] - a[0, 0] - a[1, 1]) * 2.0   # s = 4z
+            w = (a[1, 0] - a[0, 1]) / s
+            x = (a[0, 2] + a[2, 0]) / s
+            y = (a[1, 2] + a[2, 1]) / s
+            z = 0.25 * s
+        n = math.sqrt(x * x + y * y + z * z + w * w)
+        if n < 1e-12:
+            out[i] = (0.0, 0.0, 0.0, 1.0)
+        else:
+            out[i] = (x / n, y / n, z / n, w / n)
+    return out.reshape(shape + (4,))
+
+
+def quaternions_to_rotation_matrices(quaternions):
+    """(…, 4) 쿼터니언 `[x, y, z, w]` → (…, 3, 3) 회전행렬 (정규화 후 계산)."""
+    np = _require_numpy()
+    q = np.asarray(quaternions, dtype=np.float64)
+    if q.ndim < 1 or q.shape[-1] != 4:
+        raise ValueError(f"quaternions must have shape (..., 4), got {q.shape}")
+    if not np.isfinite(q).all():
+        raise ValueError("quaternions must be finite numbers")
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    if (norm < 1e-12).any():
+        raise ValueError("quaternion has zero norm")
+    q = q / norm
+    x = q[..., 0]
+    y = q[..., 1]
+    z = q[..., 2]
+    w = q[..., 3]
+    row0 = np.stack([1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),
+                     2.0 * (x * z + y * w)], axis=-1)
+    row1 = np.stack([2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z),
+                     2.0 * (y * z - x * w)], axis=-1)
+    row2 = np.stack([2.0 * (x * z - y * w), 2.0 * (y * z + x * w),
+                     1.0 - 2.0 * (x * x + y * y)], axis=-1)
+    return np.stack([row0, row1, row2], axis=-2)
+
+
 # ------------------------------------------------------------- angular speed
 
 def local_angular_speeds(rotations, fps):
@@ -665,7 +798,15 @@ def fk_track(skeleton, rotations, *, identity=None, translation=None,
     반환 필드: schema, coordinate_frame('gnm_world': +x 인물 왼쪽·+y 위·+z 정면),
     rotation_frame, fps, frames, joint_names(64), joint_parents(64, root −1),
     world_joints[T][64][3] (GNM 월드 m), local_angular_speeds[T][64] (rad/s,
-    자기 채널), links{링크: {channels, point, points[T][3]}}.
+    자기 채널), rotation_channels(관례 메타), local_rotations_xyzw[T][64][4] 와
+    world_rotations_xyzw[T][64][4] (단위 쿼터니언 [x, y, z, w], GNM 월드 축 기준
+    local: W_j = W_parent · R(local_j), 루트 W_root = R(local_root); world: W_j;
+    레스트 포즈에서 W_j = I — 관례 이름 `world_aligned_local`), links{링크:
+    {channels, point, points[T][3]}}.
+
+    회전 채널은 입력 회전을 클램프 없이 그대로 옮긴 것이고 쿼터니언은 소수 8자리로
+    반올림한다. 위치만으로는 알 수 없는 뼈축 둘레 트위스트(roll)가 여기에 남는다 —
+    `previz_3d.export_bvh()` 가 이 채널을 BVH 오일러로 직접 옮긴다.
     """
     np = _require_numpy()
     _require_gnm_common()
@@ -685,6 +826,12 @@ def fk_track(skeleton, rotations, *, identity=None, translation=None,
     transforms = sk.fk_transforms(R, identity=identity, translation=translation)
     world = transforms[..., :3, 3].astype(np.float64)             # (T, 64, 3)
     speeds = local_angular_speeds(R, fps)                         # (T, 64)
+    local_mats, world_mats = local_world_rotation_matrices(sk, R)  # (T, 64, 3, 3)
+    local_quats = np.round(rotation_matrices_to_quaternions(local_mats), 8)
+    world_quats = np.round(rotation_matrices_to_quaternions(world_mats), 8)
+    # 반올림·−0.0 정돈 (단위 쿼터니언 성분은 소수 8자리에서 1e-8 오차)
+    local_quats[np.abs(local_quats) < 5e-9] = 0.0
+    world_quats[np.abs(world_quats) < 5e-9] = 0.0
     return {
         "schema": TRACK_SCHEMA,
         "coordinate_frame": "gnm_world",
@@ -695,6 +842,14 @@ def fk_track(skeleton, rotations, *, identity=None, translation=None,
         "joint_parents": [int(p) for p in sk.joint_parents],
         "world_joints": np.round(world, 6).tolist(),
         "local_angular_speeds": np.round(speeds, 4).tolist(),
+        "rotation_channels": {
+            "local": "local_rotations_xyzw",
+            "world": "world_rotations_xyzw",
+            "quaternion_order": "xyzw",
+            "convention": ROTATION_CHANNEL_CONVENTION,
+        },
+        "local_rotations_xyzw": local_quats.tolist(),
+        "world_rotations_xyzw": world_quats.tolist(),
         "links": _build_links(sk, world, links),
     }
 

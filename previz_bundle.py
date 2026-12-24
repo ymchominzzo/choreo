@@ -7,7 +7,7 @@
 장면 스펙(JSON) 한 개와 출력 폴더를 받아 ControlNet 가이드 PNG 세트
 (OpenPose · Depth · Normal · ID 마스크 · 가림 블레이드 레이어)와 BVH 파일을
 쓰고, 간단한 JSON 매니페스트(경로 · 프레임 수 · 해상도 · 좌우 규약 · 가림 통계 ·
-경고)를 돌려준다.
+BVH rotation_source · 경고)를 돌려준다.
 
 스펙 (dict 또는 JSON 문자열)::
 
@@ -33,7 +33,11 @@
   normal    → normal_f0000.png   (카메라 공간 법선 RGB)
   id_mask   → id_mask_f0000.png  (엔티티별 L 마스크, 0=배경)
   blade     → blade_layer_f0000.png (앞 엔티티가 가린 무기/칼날 레이어)
-  bvh       → bvh_<entity>.bvh   (엔티티별 전체 트랙 BVH, cm·physical)
+  bvh       → bvh_<entity>.bvh   (엔티티별 전체 트랙 BVH, cm·physical; 트랙에
+                 local_rotations_xyzw/world_rotations_xyzw 가 있으면 실제 로컬 회전
+                 채널을 그대로 오일러로 옮긴다 → manifest files.bvh[i].rotation_source =
+                 "native_local_rotations", 없으면 world_joints 위치에서 최단호 복원 =>
+                 "reconstructed_from_positions")
 
 선택 의존성(Pillow/NumPy)이 없는 환경에서는 해당 PNG 패스를 `skipped` 에 사유와
 함께 적고 나머지를 계속한다(예외로 죽지 않음). 잘못된 스펙·트랙은 예외를 올린다.
@@ -261,9 +265,12 @@ def build_previz_bundle(spec, out_dir="", *, passes=None,
             used.add(fname)
             off = pose_sheet.to_choreo_point(e["offset"], conv)
             root_off = off if any(abs(v) > 1e-12 for v in off) else None
+            bvh_info = {}
             path = previz_3d.write_bvh(e["track"], os.path.join(out_dir, fname),
-                                       camera_convention=conv, root_offset=root_off)
-            files["bvh"].append({"entity": e["name"], "path": os.path.abspath(path)})
+                                       camera_convention=conv, root_offset=root_off,
+                                       info=bvh_info)
+            files["bvh"].append({"entity": e["name"], "path": os.path.abspath(path),
+                                 "rotation_source": bvh_info.get("rotation_source")})
 
     for frame in frames:
         frame_ents = _frame_entities(ents, frame)

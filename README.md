@@ -863,11 +863,30 @@ prompt_compile 등)는 계속 표준 라이브러리만 쓴다. 선택 모듈이
 - **`fk_track(skeleton, rotations, identity=None, translation=None, fps=30.0, links=None)`** →
   `gnm-pose-track/1` JSON dict: `{schema, coordinate_frame:'gnm_world', rotation_frame, fps, frames,
   joint_names[64], joint_parents[64](root −1), world_joints[T][64][3](m),
-  local_angular_speeds[T][64](rad/s, 자기 채널), links{pelvis, shoulders, arm, blade_tip:
-  {channels, point, points[T][3]}}}`. `local_angular_speeds`는 관절 j의 로컬 회전행렬 R_j(t)의
+  local_angular_speeds[T][64](rad/s, 자기 채널), rotation_channels{…},
+  local_rotations_xyzw[T][64][4], world_rotations_xyzw[T][64][4], links{pelvis, shoulders, arm,
+  blade_tip: {channels, point, points[T][3]}}}`. `local_angular_speeds`는 관절 j의 로컬 회전행렬 R_j(t)의
   이웃 프레임 간 측지 각/Δt(내부 중심차분, `arctan2`로 소각 정밀도 보존) — 부모 회전·루트 위치는
   들어가지 않는다. `default_links(side='left', blade_length_m=0.9)`가 채널 관절과 대표점 규칙
   (pelvis=hips, shoulders=양 어깨 중점, arm=elbow, blade_tip=hand+0.9m×unit(middle_1−hand) 가상 칼끝).
+- **회전 채널(2026-12-24 추가, 선택 필드 — 기존 필드·테스트 그대로)**: `local_rotations_xyzw`(부모 기준
+  로컬 회전) · `world_rotations_xyzw`(월드 회전 `W_j = W_parent · R(local_j)`) — 단위 쿼터니언
+  `[x, y, z, w]`, 관례 `world_aligned_local`(GNM 월드/레스트 축 기준, 레스트 포즈에서 `W_j = I`,
+  bone_aligned 입력은 `r_world = B_j r_bone` 변환 후 지수사상, 클램프 없음, 소수 8자리).
+  위치만으로는 알 수 없는 **뼈축 둘레 트위스트(roll)** 가 여기에 남는다 — bone_aligned 에서 팔·다리
+  관절의 자식 뼈 방향은 로컬 축 2 와 나란하다(실측: left_arm·left_elbow·right_elbow·
+  left_hand_middle_1 = ±e2). 헬퍼 `local_world_rotation_matrices` · `rotation_matrices_to_quaternions` ·
+  `quaternions_to_rotation_matrices`, 상수 `ROTATION_CHANNEL_CONVENTION`.
+- **BVH 회전 소스(previz_3d.export_bvh, 2026-12-24)**: 트랙에 회전 채널이 있으면 그 실제 로컬
+  회전을 그대로 BVH `Zrotation Xrotation Yrotation` 오일러로 옵긴다 — `B_j(k) = M · W_j(k) ·
+  W_j(rest)^T · M^T`(M = GNM→choreo 점 변환 physical diag(1,1,−1) | legacy diag(−1,1,−1),
+  반사여도 det +1 회전), `L_bvh_j = B_root | B_p^T B_j`. 채널이 없는 예전 트랙만 위치에서
+  최단호(swing) 복원(트위스트 0)으로 자동 폴백. `export_bvh_info()` / `track_rotation_source()` /
+  `write_bvh(..., info=dict)` 가 `rotation_source`(`native_local_rotations` |
+  `reconstructed_from_positions`)를 돌려주고 `previz_bundle` 매니페스트 `files.bvh[i].rotation_source`
+  에 실린다. 형식이 겪진 채널은 ValueError(조용히 폴백하지 않음). 실측: `gnm_body` 30fps 12프레임에서
+  전완 롤 +38.42°(frame 3) / −38.62°(frame 9) 보존 vs 위치 복원 0.0001°, BVH 월드 방향 오차 0.00014°,
+  위치 오차 0.00013cm; physical/legacy 거울은 `legacy = S_x · physical · S_x`(det +1).
 - **`motion_chain.link_peaks(track, mapping=None)`** (stdlib): 링크 채널의 자기 채널 각속도를 직교 합
   sqrt(Σ s_c²)으로 묶어 최댓값(동률이면 이른 프레임)의 시각 `k/fps`를 `{pelvis, shoulders, arm,
   blade_tip}`으로 돌려준다 — 기존 `validate_motion_chain()`의 `chain` 필드에 그대로. 월드 위치
@@ -892,13 +911,17 @@ prompt_compile 등)는 계속 표준 라이브러리만 쓴다. 선택 모듈이
   FK는 google-gnm 전체 모델 `joint_transforms_world`와 최대 차 0.0, `fk_track` 31프레임 ~0.13s,
   `link_peaks` ~0.2ms, `project_track` 31프레임 ~0.02s, 실루엣 PNG ~0.3s/프레임, 4키프레임 실루엣
   그리드 ~1.1s(모두 CPU).
-- **테스트** `test_gnm_bridge.py`(21 tests): stdlib 17건(numpy/PIL 없이 `python3 -S` 통과) — `link_peaks`
+- **테스트** `test_gnm_bridge.py`(23 tests): stdlib 17건(numpy/PIL 없이 `python3 -S` 통과) — `link_peaks`
   정점 패턴·직교 합·동률·mapping·오류, 월드 위치 속도 `wrist_driven` 오탐 방지, 좌표 변환(카메라 방향),
   `nodes/edges` 투영의 `engine.project()` 일치·뒤쪽 카메라 노드·`auto_camera`·`pick_frames`, 스틱맨 PNG,
-  numpy/PIL 누락 `ImportError` 안내, 트랙 JSON 왕복. GNM 통합 3건(venv: numpy+google-gnm+`gnm_body.npz`)
-  — 부분 로드 크기(<1MB)·축 변환 항등·전체 모델 FK 패리티, 베기 정점 `0.100<0.183<0.283<0.317` 통과·
-  월드 속도 함정, 실루엣 PNG·4키프레임 그리드. 위임 실행:
-  `GNM_CACHE_DIR=... CHOREO_GNM_PYTHON=<venv python> python3 test_gnm_bridge.py`.
+  numpy/PIL 누락 `ImportError` 안내, 트랙 JSON 왕복. numpy 쿼터니언 도우미 1건(행렬↔쿼터니언 왕복·오류).
+  GNM 통합 4건(venv: numpy+google-gnm+`gnm_body.npz`) — 부분 로드 크기(<1MB)·축 변환 항등·전체 모델 FK
+  패리티, 베기 정점 `0.100<0.183<0.283<0.317` 통과·월드 속도 함정, 실루엣 PNG·4키프레임 그리드,
+  회전 채널(단위 쿼터니언·직교·det+1·FK 패리티)과 전완 뼈축 60° 롤(손 위치 불변, local/world twist
+  60°, BVH native −60° vs 위치 복원 0°). 위임 실행:
+  `GNM_CACHE_DIR=... CHOREO_GNM_PYTHON=<venv python> python3 test_gnm_bridge.py`. `test_previz_3d.py`(15 tests):
+  기존 11 + 네이티브 회전 채널 4건(순수 뼈축 롤 60° 보존 vs 폴백 0°, 위치·월드 방향 왕복(rest_frame 0/2,
+  physical/legacy), `det(R)=+1`·거울 `S_x·R·S_x` 손방향(handedness), world-only·형식 오류·폴백).
 - **한계**: GNM Body는 2026-12-21 공개 프리뷰(API·가중치 버전 변동 가능). 포즈 보정 없음(LBS 과굽힘
   부피 손실 가능), 관절 한계값 없음(한계표는 우리 쪽 정의 필요), 영상→Body 포즈 추정기 없음(포즈 벡터는
   직접 저작·외부 피팅). `blade_tip` 길이 0.9m·양 어깨 채널·직교 합 규칙은 가정값이다. choreo 화면

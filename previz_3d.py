@@ -5,23 +5,46 @@
 Blender · Unity · Cascadeur 등에 그대로 끌어다 열 수 있는 BioVision Hierarchical
 (BVH) 텍스트(`HIERARCHY` + `MOTION`)를 만든다. NumPy · Pillow · GPU 없음.
 
-실측 입력(track)에는 회전/Euler 채널이 없다
-------------------------------------------------
-`gnm_bridge.fk_track()` 이 실제로 내보내는 필드는 schema·coordinate_frame·
-rotation_frame·fps·frames·joint_names·joint_parents·world_joints[T][J][3]·
-local_angular_speeds·links 뿐이고, 관절 회전(axis-angle/Euler/쿼터니언)은 트랙에
-담기지 않는다(원회전은 fk_track 호출 시에만 쓰이고 버려진다). 그래서 여기서는
-**world_joints 위치에서 직접 로컬 회전을 복원**한다:
+회전 소스 두 가지 — 실제 로컬 회전 채널 우선, 위치 복원은 자동 폴백
+----------------------------------------------------------------
+`gnm_bridge.fk_track()` 은 `gnm-pose-track/1` 에 관절 회전 채널을 담는다(2026-12-24
+추가): `local_rotations_xyzw[T][J][4]` 와 `world_rotations_xyzw[T][J][4]` — 단위
+쿼터니언 `[x, y, z, w]`, 관례 `world_aligned_local` (GNM 월드/레스트 축 기준,
+`W_j = W_parent · R(local_j)`, 루트 `W_root = R(local_root)`, 레스트 포즈에서
+`W_j = I`). 트랙에 이 채널이 있으면 `export_bvh()` 는 **그 실제 로컬 회전을 그대로**
+BVH `Zrotation Xrotation Yrotation` 오일러로 옮긴다(`rotation_source =
+"native_local_rotations"`):
 
-- BVH 레스트 포즈 = `rest_frame`(기본 0)의 월드 관절 위치. 자식 OFFSET = 레스트
-  부모→자식 벡터(×scale), 루트 OFFSET = 0(루트 위치는 position 채널이 월드 좌표).
+- BVH 레스트 포즈 = `rest_frame`(기본 0)의 월드 관절 위치, 모든 채널 0. 자식 OFFSET =
+  레스트 부모→자식 벡터(×scale), 루트 OFFSET = 0(루트 위치는 position 채널이 월드 좌표).
+- 좌표 변환: GNM→choreo 점 변환과 같은 직교행렬 `M` (`physical` = diag(1,1,-1),
+  `legacy` = diag(-1,1,-1) — `pose_sheet.to_choreo_point` 그대로)로 회전을 켤레
+  변환한다: `B_j(k) = M · W_j(k) · W_j(rest)^T · M^T` (BVH 월드 회전),
+  `L_bvh_j(k) = B_root(k)`(루트) 또는 `B_p(k)^T · B_j(k)` (BVH 로컬 회전).
+  그러면 BVH FK 위치가 `to_choreo_point(world_joints)` 와 정확히 일치하고
+  (OFFSET 이 레스트 위치 차이므로), BVH 월드 회전이 원본 월드 회전과 rest_frame
+  기준으로 일치한다. `rest_frame` 에서 모든 채널은 0 이 된다. `M` 이 반사(det −1,
+  physical)여도 `M · R · M^T` 는 det +1 인 회전이다 — 거울상에서 회전축은 `M a` 로,
+  회전각 부호는 `det(M)` 만큼 뒤집힌다(레스트 회전을 뺀 `W · W_rest^T` 로 켤레
+  변환하므로 반사가 두 번 들어가 det 는 항상 +1).
+- `local_rotations_xyzw` 가 없고 `world_rotations_xyzw` 만 있으면 부모 체인으로
+  로컬(= `W_p^T W_j`)을 구해 같은 경로를 쓴다. 채널이 아예 없으면 아래 폴백으로 간다.
+- 형식이 깨진 채널(프레임 수·관절 수 불일치, 0 이거나 비단위인 쿼터니언, 비유한값)은
+  ValueError 다 — 조용히 폴백하지 않는다.
+
+회전 채널이 없는 예전 트랙 (폴백, `rotation_source = "reconstructed_from_positions"`)
+-------------------------------------------------------------------------------
+예전 `gnm_bridge.fk_track()` 출력처럼 `world_joints` 뿐인 트랙은 **위치에서 직접
+로컬 회전을 복원**한다:
+
 - 루트 회전 = 0. 각 자식 c(부모 p)마다 현재 프레임의 월드 뼈 방향을 부모 누적
   회전 G_p 로 되돌린 로컬 방향과 레스트 뼈 방향 사이의 **최단호(swing) 회전**을
   R_local(c) 로 잡고 G_c = G_p · R_local(c).
 - 이렇게 하면 뼈 길이가 일정한(강체 FK) 한 모든 프레임에서 관절 위치가 원본
   world_joints 와 정확히 재현된다(회전 채널만으로). 대신 뼈축 둘레의 **트위스트
   (roll)** 는 최단호 회전이라 0 이다 — 손목/전완 비틀림 같은 roll 은 표현되지 않는다.
-  (트랙에 회전 채널이 없어 위치만으로는 roll 을 알 수 없다; 문서화된 한계.)
+  (위치만으로는 roll 을 알 수 없다; 실제 roll 은 회전 채널이나 `gnm_bridge` 입력을
+  쓰면 보존된다.)
 
 BVH 관례
 --------
@@ -39,7 +62,12 @@ BVH 관례
 공개 함수
 - `export_bvh(track, *, camera_convention="physical", root_offset=None, scale=100.0, rest_frame=0)`
   → BVH 전체 텍스트(str).
-- `write_bvh(track, out_path, *, ...)` → 파일로 저장하고 out_path(str) 반환.
+- `export_bvh_info(track, *, ...)` → 위 텍스트와 메타데이터
+  `{bvh, rotation_source, camera_convention, rest_frame, scale, frames, joints}`.
+- `track_rotation_source(track)` → `"native_local_rotations"` 또는
+  `"reconstructed_from_positions"`.
+- `write_bvh(track, out_path, *, ...)`, `info=dict` → 파일로 저장하고 out_path(str) 반환,
+  `info` 를 주면 메타데이터로 채운다.
 """
 
 from __future__ import annotations
@@ -51,7 +79,9 @@ import pose_sheet
 
 __all__ = [
     "BVH_SCHEMA", "CHANNEL_ORDER", "CHANNEL_STRING", "DEFAULT_SCALE",
-    "export_bvh", "write_bvh",
+    "ROTATION_SOURCE_NATIVE", "ROTATION_SOURCE_RECONSTRUCTED", "ROTATION_SOURCES",
+    "LOCAL_ROTATION_FIELD", "WORLD_ROTATION_FIELD",
+    "export_bvh", "export_bvh_info", "track_rotation_source", "write_bvh",
 ]
 
 BVH_SCHEMA = "choreo-previz-bvh/1"
@@ -59,6 +89,22 @@ CHANNEL_ORDER = "ZXY"
 CHANNEL_STRING = "Zrotation Xrotation Yrotation"
 DEFAULT_SCALE = 100.0
 _IDENTITY = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+# 회전 채널 (gnm_bridge.fk_track 출력, world_aligned_local 단위 쿼터니언 xyzw)
+ROTATION_SOURCE_NATIVE = "native_local_rotations"
+ROTATION_SOURCE_RECONSTRUCTED = "reconstructed_from_positions"
+ROTATION_SOURCES = (ROTATION_SOURCE_NATIVE, ROTATION_SOURCE_RECONSTRUCTED)
+LOCAL_ROTATION_FIELD = "local_rotations_xyzw"
+WORLD_ROTATION_FIELD = "world_rotations_xyzw"
+_QUAT_NORM_TOLERANCE = 1e-3
+
+# GNM 점 → choreo 월드 점 변환과 같은 직교행렬(pose_sheet.to_choreo_point):
+#   legacy   (-x, y, -z) = diag(-1, 1, -1)  (det +1, 180° 요 회전)
+#   physical ( x, y, -z) = diag( 1, 1, -1)  (det −1, 좌우 반사)
+_CAMERA_MIRRORS = {
+    "legacy": ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
+    "physical": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
+}
 
 
 # ------------------------------------------------------------------ tiny 3x3 math
@@ -159,6 +205,99 @@ def _solve_local_rotation(pairs):
     return r
 
 
+def _mirror_rotation(m, r):
+    """직교행렬 m 의 켤레 변환 m · r · m^T (m 이 반사여도 r 이 회전이면 회전)."""
+    return _mat_mul(_mat_mul(m, r), _mat_transpose(m))
+
+
+def _quat_xyzw_to_mat(q):
+    """단위 쿼터니언 (x, y, z, w) → 회전행렬."""
+    x, y, z, w = q
+    return _quat_to_mat(w, x, y, z)
+
+
+def _parse_quat_frame(raw, field, joints, total):
+    """track[field] ([T][J][4] xyzw) 검증 → 프레임별 정규화 쿼터니언 목록."""
+    if not isinstance(raw, list) or len(raw) != total:
+        got = (f"list of {len(raw)}" if isinstance(raw, list)
+               else type(raw).__name__)
+        raise ValueError(
+            f"track {field} must list {total} frames (one per world_joints frame), "
+            f"got {got}")
+    out = []
+    for k, row in enumerate(raw):
+        if not isinstance(row, list) or len(row) != joints:
+            raise ValueError(
+                f"track {field}[{k}] must list {joints} joint quaternions")
+        qs = []
+        for j, q in enumerate(row):
+            if not isinstance(q, (list, tuple)) or len(q) != 4:
+                raise ValueError(f"track {field}[{k}][{j}] must be [x, y, z, w]")
+            vals = []
+            for v in q:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or not math.isfinite(v):
+                    raise ValueError(
+                        f"track {field}[{k}][{j}] must hold 4 finite numbers, got {q!r}")
+                vals.append(float(v))
+            norm = math.sqrt(sum(v * v for v in vals))
+            if abs(norm - 1.0) > _QUAT_NORM_TOLERANCE:
+                raise ValueError(
+                    f"track {field}[{k}][{j}] is not a unit quaternion "
+                    f"(norm {norm:.6f})")
+            qs.append((vals[0] / norm, vals[1] / norm, vals[2] / norm, vals[3] / norm))
+        out.append(qs)
+    return out
+
+
+def _world_from_local(local, root, cleaned, order):
+    """로컬 회전행렬 목록 → 월드 회전행렬 목록 (W_j = W_parent · L_j)."""
+    world = [None] * len(local)
+    for j in order:
+        world[j] = local[j] if j == root else _mat_mul(world[cleaned[j]], local[j])
+    return world
+
+
+def _local_from_world(world, root, cleaned, order):
+    """월드 회전행렬 목록 → 로컬 회전행렬 목록 (L_j = W_parent^T · W_j)."""
+    local = [None] * len(world)
+    for j in order:
+        if j == root:
+            local[j] = world[j]
+        else:
+            local[j] = _mat_mul(_mat_transpose(world[cleaned[j]]), world[j])
+    return local
+
+
+def _track_rotation_channels(track, names, root, cleaned, order, total):
+    """트랙의 네이티브 회전 채널 → (local_mats, world_mats) 프레임 목록, 없으면 None.
+
+    `local_rotations_xyzw` 우선; 없고 `world_rotations_xyzw` 만 있으면 부모 체인으로
+    로컬(= W_parent^T W_j)을 구한다. 둘 다 없으면 None(위치 복원 폴백).
+    형식이 깨진 채널은 ValueError.
+    """
+    joints = len(names)
+    local_raw = track.get(LOCAL_ROTATION_FIELD)
+    world_raw = track.get(WORLD_ROTATION_FIELD)
+    local_q = (_parse_quat_frame(local_raw, LOCAL_ROTATION_FIELD, joints, total)
+               if local_raw is not None else None)
+    world_q = (_parse_quat_frame(world_raw, WORLD_ROTATION_FIELD, joints, total)
+               if world_raw is not None else None)
+    if local_q is None and world_q is None:
+        return None
+    local_all, world_all = [], []
+    for k in range(total):
+        if local_q is not None:
+            local = [_quat_xyzw_to_mat(q) for q in local_q[k]]
+            world = _world_from_local(local, root, cleaned, order)
+        else:
+            world = [_quat_xyzw_to_mat(q) for q in world_q[k]]
+            local = _local_from_world(world, root, cleaned, order)
+        local_all.append(local)
+        world_all.append(world)
+    return local_all, world_all
+
+
 def _euler_zxy_deg(r):
     """R = Rz(rz)·Rx(rx)·Ry(ry) → (rz, rx, ry) 도(°). 짐벌락(rx=±90°)에서도 유한값."""
     m00, m01, m02 = r[0][0], r[0][1], r[0][2]
@@ -228,14 +367,22 @@ def _bvh_name(name):
 
 
 # ------------------------------------------------------------------ export
-def export_bvh(track, *, camera_convention="physical", root_offset=None,
-               scale=DEFAULT_SCALE, rest_frame=0):
-    """gnm-pose-track/1 → BVH 텍스트(str).
+def export_bvh_info(track, *, camera_convention="physical", root_offset=None,
+                    scale=DEFAULT_SCALE, rest_frame=0):
+    """gnm-pose-track/1 → BVH 텍스트와 메타데이터 dict.
 
     camera_convention: "physical"(기본, 좌우 비반전) | "legacy" — `pose_sheet.to_choreo_point`.
     root_offset: choreo 월드 미터 [dx, dy, dz] (또는 None) — 전 프레임 루트 위치에 더한다.
     scale: 미터 → BVH 단위 배율(기본 100 = cm).
     rest_frame: BVH 레스트 포즈로 쓸 프레임 인덱스(기본 0).
+
+    반환 dict:
+      bvh               BVH 전체 텍스트(str)
+      rotation_source   "native_local_rotations"(트랙의 local_rotations_xyzw /
+                        world_rotations_xyzw 를 직접 오일러로) |
+                        "reconstructed_from_positions"(회전 채널 없는 예전 트랙 —
+                        world_joints 위치에서 최단호(swing)로 복원, 트위스트 0)
+      camera_convention, rest_frame, scale, frames, joints
     """
     conv = pose_sheet.check_camera_convention(camera_convention)
     names, parents, world, fps, total = pose_sheet._track_parts(track)
@@ -279,31 +426,55 @@ def export_bvh(track, *, camera_convention="physical", root_offset=None,
             rest_dir[j] = (d[0] / length, d[1] / length, d[2] / length)
 
     rot_frames = []
-    for k in range(total):
-        pts = frames[k]
-        g = [None] * n
-        rot = [(0.0, 0.0, 0.0)] * n
-        for j in order:
-            g_parent = _IDENTITY if j == root else g[cleaned[j]]
-            # BVH: 자식 c 의 위치 = pos(j) + G_j · offset_c (G_j = 부모 누적 회전 · R_local_j)
-            # → 자식 뼈 방향들로 R_local_j 를 푼다: R_local_j · rest_dir_c = G_parent^T · wdir(j→c)
-            pairs = []
-            gp_t = _mat_transpose(g_parent)
-            for c in children[j]:
-                rd = rest_dir[c]
-                if rd is None:
-                    continue
-                d = _vec_sub(pts[c], pts[j])
-                length = _vec_norm(d)
-                if length <= 1e-9:
-                    continue
-                wdir = (d[0] / length, d[1] / length, d[2] / length)
-                pairs.append((rd, _mat_vec(gp_t, wdir)))
-            r_local = _solve_local_rotation(pairs)
-            g[j] = _mat_mul(g_parent, r_local)
-            rot[j] = _euler_zxy_deg(r_local)
-        root_pos = tuple((pts[root][i] + off[i]) * scale for i in range(3))
-        rot_frames.append((root_pos, rot))
+    native = _track_rotation_channels(track, names, root, cleaned, order, total)
+    if native is not None:
+        # 실제 로컬 회전 채널 → BVH 월드 회전 B_j(k) = M · W_j(k) · W_j(rest)^T · M^T,
+        # BVH 로컬 회전 L_bvh_j = B_root (루트) 또는 B_p^T · B_j.
+        rotation_source = ROTATION_SOURCE_NATIVE
+        _local_all, world_all = native
+        mirror = _CAMERA_MIRRORS[conv]
+        rest_world_t = [_mat_transpose(world_all[rest_frame][j]) for j in range(n)]
+        for k in range(total):
+            pts = frames[k]
+            b = [_mirror_rotation(mirror, _mat_mul(world_all[k][j], rest_world_t[j]))
+                 for j in range(n)]
+            rot = [(0.0, 0.0, 0.0)] * n
+            for j in order:
+                if j == root:
+                    r_local = b[j]
+                else:
+                    r_local = _mat_mul(_mat_transpose(b[cleaned[j]]), b[j])
+                rot[j] = _euler_zxy_deg(r_local)
+            root_pos = tuple((pts[root][i] + off[i]) * scale for i in range(3))
+            rot_frames.append((root_pos, rot))
+    else:
+        # 회전 채널 없는 예전 트랙 — 위치에서 최단호(swing)로 복원, 트위스트 0.
+        rotation_source = ROTATION_SOURCE_RECONSTRUCTED
+        for k in range(total):
+            pts = frames[k]
+            g = [None] * n
+            rot = [(0.0, 0.0, 0.0)] * n
+            for j in order:
+                g_parent = _IDENTITY if j == root else g[cleaned[j]]
+                # BVH: 자식 c 의 위치 = pos(j) + G_j · offset_c (G_j = 부모 누적 회전 · R_local_j)
+                # → 자식 뼈 방향들로 R_local_j 를 푼다: R_local_j · rest_dir_c = G_parent^T · wdir(j→c)
+                pairs = []
+                gp_t = _mat_transpose(g_parent)
+                for c in children[j]:
+                    rd = rest_dir[c]
+                    if rd is None:
+                        continue
+                    d = _vec_sub(pts[c], pts[j])
+                    length = _vec_norm(d)
+                    if length <= 1e-9:
+                        continue
+                    wdir = (d[0] / length, d[1] / length, d[2] / length)
+                    pairs.append((rd, _mat_vec(gp_t, wdir)))
+                r_local = _solve_local_rotation(pairs)
+                g[j] = _mat_mul(g_parent, r_local)
+                rot[j] = _euler_zxy_deg(r_local)
+            root_pos = tuple((pts[root][i] + off[i]) * scale for i in range(3))
+            rot_frames.append((root_pos, rot))
 
     lines = ["HIERARCHY"]
 
@@ -337,17 +508,57 @@ def export_bvh(track, *, camera_convention="physical", root_offset=None,
             rz, rx, ry = rot[j]
             vals += [_fmt(rz, 4), _fmt(rx, 4), _fmt(ry, 4)]
         lines.append(" ".join(vals))
-    return "\n".join(lines) + "\n"
+    return {
+        "bvh": "\n".join(lines) + "\n",
+        "rotation_source": rotation_source,
+        "camera_convention": conv,
+        "rest_frame": rest_frame,
+        "scale": scale,
+        "frames": total,
+        "joints": n,
+    }
+
+
+def export_bvh(track, *, camera_convention="physical", root_offset=None,
+               scale=DEFAULT_SCALE, rest_frame=0):
+    """gnm-pose-track/1 → BVH 텍스트(str).
+
+    트랙에 `local_rotations_xyzw`/`world_rotations_xyzw` 가 있으면 그 실제 로컬 회전을
+    그대로 오일러로 옮기고(트위스트 보존), 없으면 world_joints 위치에서 최단호(swing)로
+    복원한다(트위스트 0). 어느 모드인지는 `export_bvh_info()["rotation_source"]` 또는
+    `track_rotation_source(track)` 로 확인한다.
+    """
+    return export_bvh_info(track, camera_convention=camera_convention,
+                           root_offset=root_offset, scale=scale,
+                           rest_frame=rest_frame)["bvh"]
+
+
+def track_rotation_source(track):
+    """이 트랙이 BVH 회전 채널을 어디서 얻는지: "native_local_rotations" |
+    "reconstructed_from_positions". 형식이 깨진 회전 채널은 ValueError."""
+    names, parents, _world, _fps, total = pose_sheet._track_parts(track)
+    root, cleaned, _children, order = _build_hierarchy(parents)
+    native = _track_rotation_channels(track, names, root, cleaned, order, total)
+    return ROTATION_SOURCE_RECONSTRUCTED if native is None else ROTATION_SOURCE_NATIVE
 
 
 def write_bvh(track, out_path, *, camera_convention="physical", root_offset=None,
-              scale=DEFAULT_SCALE, rest_frame=0):
-    """`export_bvh` 결과를 UTF-8 텍스트 파일로 저장하고 out_path(str) 반환."""
-    text = export_bvh(track, camera_convention=camera_convention,
-                      root_offset=root_offset, scale=scale, rest_frame=rest_frame)
+              scale=DEFAULT_SCALE, rest_frame=0, info=None):
+    """`export_bvh` 결과를 UTF-8 텍스트 파일로 저장하고 out_path(str) 반환.
+
+    info: dict 를 주면 `export_bvh_info` 의 메타데이터(rotation_source 등, bvh 텍스트
+    제외)로 채운다 — previz_bundle 매니페스트용.
+    """
+    if info is not None and not isinstance(info, dict):
+        raise TypeError(f"info must be a dict or None, got {type(info).__name__}")
+    meta = export_bvh_info(track, camera_convention=camera_convention,
+                           root_offset=root_offset, scale=scale, rest_frame=rest_frame)
+    text = meta.pop("bvh")
     parent = os.path.dirname(os.path.abspath(str(out_path)))
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(text)
+    if info is not None:
+        info.update(meta)
     return str(out_path)
