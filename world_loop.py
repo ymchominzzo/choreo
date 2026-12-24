@@ -56,13 +56,16 @@
   (`max_simultaneous_360`, 45° 섹터), 전경 활성 상한(`max_front_active`).
   모든 필드 기본값은 `None` (= 제한 없음).
 * `WorldState` — 샷을 넘어 이어지는 월드 상태(`entities`, `reserve_enemy_ids`,
-  `scars_and_debris`, `phase_step`, `loop_index`, `callbacks`).
+  `scars_and_debris`, `decals`, `phase_step`, `loop_index`, `callbacks`).
+  `decals` 는 `surface_decals.DecalSystem.to_state()["decals"]` 스냅샷으로, 샷 end-state
+  에서 다음 샷 start-state 로 그대로 이어진다(기본 `[]`, 기존 동작 비파괴).
 * `ShotStep` — 한 샷의 정의(`shot_id`, `duration_s`, `events`, `chokepoint`,
   `preset`, `camera_convention`, `playback_speed_x`, `generation_mode`,
   `intentional_slowmo`, `appearance_prop_flow`). `preset` 은 샷마다 바꿀 수 있다.
 * `WorldLoop` — 샷 순서 실행기. `step(shot)` / `run(shots)`,
   `select_preset(name, **overrides)`, `to_story_contract_beats()`,
-  `to_clip_gate_cards()`.
+  `to_clip_gate_cards()`. 표면 데칼 연결은 선택형: `attach_decal_system(system)`,
+  `set_decal_state(state)` / `decal_state()`, `restore_decal_system()`, `sync_decal_system()`.
 
 이벤트(`ShotStep.events` 의 dict, `type` 키)
 -------------------------------------------
@@ -438,6 +441,9 @@ class WorldState:
     entities: dict = field(default_factory=dict)
     reserve_enemy_ids: list = field(default_factory=list)
     scars_and_debris: list = field(default_factory=list)
+    # surface_decals.DecalSystem.to_state()["decals"] 스냅샷 — 컷 경계를 넘어
+    # 표면 데칼(흉터·파편 착지 자국)을 그대로 이어 나른다(scars_and_debris 와 동일 원칙).
+    decals: list = field(default_factory=list)
     phase_step: float = 0.0
     loop_index: int = 0
     callbacks: dict = field(default_factory=lambda: {"planted": [], "paid_off": []})
@@ -489,6 +495,18 @@ class WorldState:
             scars.append(item)
         self.scars_and_debris = scars
 
+        # decals — 선택 필드(기본 []) · JSON 안전한 데칼 상태 dict 목록.
+        if self.decals is None:
+            self.decals = []
+        if not isinstance(self.decals, (list, tuple)):
+            raise ValueError("decals must be a list of decal state dicts")
+        decals = []
+        for i, d in enumerate(self.decals):
+            if not isinstance(d, dict):
+                raise ValueError(f"decals[{i}] must be a dict")
+            decals.append(copy.deepcopy(d))
+        self.decals = decals
+
         self.phase_step = _num(self.phase_step, "phase_step", nonneg=True)
         if isinstance(self.loop_index, bool) or not isinstance(self.loop_index, int) or self.loop_index < 0:
             raise ValueError("loop_index must be an integer >= 0")
@@ -535,6 +553,7 @@ class WorldState:
             "entities": entities,
             "reserve_enemy_ids": list(self.reserve_enemy_ids),
             "scars_and_debris": scars,
+            "decals": copy.deepcopy(self.decals),
             "phase_step": float(self.phase_step),
             "loop_index": int(self.loop_index),
             "callbacks": {"planted": list(self.callbacks["planted"]),
@@ -554,6 +573,7 @@ class WorldState:
             entities=copy.deepcopy(data.get("entities", {})),
             reserve_enemy_ids=list(data.get("reserve_enemy_ids", [])),
             scars_and_debris=copy.deepcopy(data.get("scars_and_debris", [])),
+            decals=copy.deepcopy(data.get("decals", [])),
             phase_step=data.get("phase_step", 0.0),
             loop_index=data.get("loop_index", 0),
             callbacks=copy.deepcopy(data.get("callbacks",
@@ -799,8 +819,83 @@ class WorldLoop:
         self.results = []
         self._shots = []
         self._meta = []
+        # 선택: surface_decals.DecalSystem — 붙이면 샷이 끝날 때마다 데칼 상태를
+        # end_state.decals 로 스냅샷해 다음 샷 start_state 로 이어 나른다.
+        self.decal_system = None
+        self.advance_decals_on_step = True
 
     # --- 선택 ---------------------------------------------------------------
+
+    def attach_decal_system(self, system):
+        """표면 데칼 시스템 연결 — 현재 상태를 self.state.decals 에 즉시 반영한다.
+
+        `step()` 마다 `system.update(shot.duration_s)` 로 시간을 진행하고
+        `system.to_state()["decals"]` 를 end-state 에 싣는다(기본 동작; 끄려면
+        `advance_decals_on_step=False`). 반환: 연결된 system.
+        """
+        if system is None:
+            self.decal_system = None
+            return None
+        if not hasattr(system, "to_state") or not callable(system.to_state):
+            raise ValueError("decal system must provide to_state() (DecalSystem)")
+        self.decal_system = system
+        self.state.decals = copy.deepcopy(system.to_state().get("decals", []))
+        return system
+
+    def set_decal_state(self, state):
+        """직렬화된 데칼 상태를 WorldState.decals 에 싣는다(다음 샷으로 이어짐).
+
+        인자: DecalSystem | to_state() dict | decal state dict 목록.
+        반환: state.decals (list, deepcopy).
+        """
+        if state is None:
+            decals = []
+        elif hasattr(state, "to_state") and callable(state.to_state):
+            decals = state.to_state().get("decals", [])
+        elif isinstance(state, dict):
+            decals = state.get("decals", [])
+        elif isinstance(state, (list, tuple)):
+            decals = list(state)
+        else:
+            raise ValueError("decal state must be DecalSystem, dict or list")
+        out = []
+        for i, d in enumerate(decals):
+            if not isinstance(d, dict):
+                raise ValueError(f"decals[{i}] must be a dict")
+            out.append(copy.deepcopy(d))
+        self.state.decals = out
+        return copy.deepcopy(self.state.decals)
+
+    def decal_state(self):
+        """현재 WorldState.decals 스냅샷(deepcopy)."""
+        return copy.deepcopy(self.state.decals)
+
+    def restore_decal_system(self, system=None, **kwargs):
+        """현재 WorldState.decals 로 surface_decals.DecalSystem 을 복원한다.
+
+        `system` 을 주면 그 표면 레지스트리/설정을 재사용한다(`from_state`).
+        반환: DecalSystem.
+        """
+        import surface_decals
+        if system is not None:
+            surfaces = kwargs.pop("surfaces", list(system.surfaces.values()))
+            kwargs.setdefault("capacity", system.capacity)
+            kwargs.setdefault("exclude_characters", system.exclude_characters)
+            kwargs.setdefault("allow_unbound", system.allow_unbound)
+            kwargs.setdefault("character_ids", system.character_ids)
+            return surface_decals.DecalSystem.from_state(
+                {"decals": self.state.decals, **kwargs.pop("state_extra", {})},
+                surfaces=surfaces, **kwargs)
+        return surface_decals.DecalSystem.from_state(
+            {"decals": self.state.decals}, **kwargs)
+
+    def sync_decal_system(self, system=None):
+        """연결된 데칼 시스템 상태를 지금 즉시 self.state.decals 로 스냅샷한다."""
+        system = system if system is not None else self.decal_system
+        if system is None:
+            raise ValueError("no decal system attached")
+        self.state.decals = copy.deepcopy(system.to_state().get("decals", []))
+        return copy.deepcopy(self.state.decals)
 
     def select_preset(self, preset, **overrides):
         """연출조건 프리셋을 명시적으로 선택한다(제안을 채택하거나 다른 걸 고름)."""
@@ -1219,6 +1314,16 @@ class WorldLoop:
                 and spec.max_simultaneous_360 is not None:
             auto_entered = self._auto_refill(end, spec)
 
+        # --- 표면 데칼 상태 이어가기(연결된 경우만, 기본 동작은 그대로) -------
+        if self.decal_system is not None:
+            if self.advance_decals_on_step:
+                try:
+                    self.decal_system.update(duration)
+                except TypeError:
+                    pass
+            end.decals = copy.deepcopy(
+                self.decal_system.to_state().get("decals", []))
+
         end.shot_index = index
         end.current_shot_id = shot.shot_id
 
@@ -1302,6 +1407,7 @@ class WorldLoop:
             "sector_occupancy": _sector_occupancy(end, sector_deg),
             "phase_step": float(end.phase_step),
             "scars_carried": copy.deepcopy(end.to_dict()["scars_and_debris"]),
+            "decals": copy.deepcopy(end.decals),
             "callbacks": copy.deepcopy(end.callbacks),
             "flags": {
                 "major_hit": meta["major_hit"],
@@ -1464,6 +1570,7 @@ class WorldLoop:
                 "reserve_remaining": res["reserve_remaining"],
                 "ending_hook": res["ending_hook"],
                 "scars_carried": copy.deepcopy(res["end_state"]["scars_and_debris"]),
+                "decals_carried": copy.deepcopy(res["end_state"].get("decals", [])),
                 "callbacks": copy.deepcopy(res["end_state"]["callbacks"]),
                 "violations": copy.deepcopy(res["violations"]),
             })
@@ -1515,6 +1622,7 @@ def initial_state_from_spec(spec):
         entities=entities,
         reserve_enemy_ids=list(spec.get("reserve_enemy_ids", [])),
         scars_and_debris=copy.deepcopy(spec.get("scars_and_debris", [])),
+        decals=copy.deepcopy(spec.get("decals", [])),
         phase_step=spec.get("phase_step", 0.0),
         loop_index=spec.get("loop_index", 0),
         callbacks=copy.deepcopy(spec.get("callbacks",

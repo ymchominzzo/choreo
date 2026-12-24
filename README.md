@@ -52,6 +52,7 @@ python3 test_controlnet_export.py  # ControlNet 가이드(OpenPose·Depth·Norma
 python3 test_previz_bundle.py   # 무상태 3D 프리비즈 번들(choreo_previz_bundle) 테스트
 python3 test_world_loop.py      # 멀티샷 월드 상태 루프·연출조건 프리셋(choreo_world_loop_validate) 테스트
 python3 test_previz_3d.py       # BVH 출력(네이티브 회전 채널 포함) 테스트
+python3 test_surface_decals.py  # 표면 데칼·파편 시뮬(dream-engine MIT 포트)+world_loop 이어가기 테스트 (vendor 불필요)
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
@@ -1060,3 +1061,32 @@ Shot N 의 end-state 가 Shot N+1 의 start-state 로 자동 바인딩된다(쓰
 - 새 3D/ControlNet 작업은 `physical` 고정을 권장한다. `engine.export`/`project`를 통일하려면 `camera_convention`
   인자 추가가 필요하지만 동작 변경이라 별도 결정 사안이다(이번 패치는 문서만).
 - 카메라는 **+z를 본다**(기본 `(0,2,-20)`), `zc<=0.01`은 `behind_camera`.
+
+## 표면 데칼·파편 시뮬 (surface_decals.py · debris_sim.py, 2026-12-25) — dream-engine MIT 포트
+
+`LSP-Game-Studio/dream-engine` 의 MIT 라이선스 `packages/engine/src/decals.ts` · `debris.ts`
+(commit `1b0c57417eb32482b5a5315c96ce360ece503f1e`)를 choreo 용도로 이식한 **순수 표준 라이브러리**
+(의존성 0) CPU 모듈 2개. 두 모듈 헤더에 원본 MIT 고지 전문을 포함한다.
+
+- **surface_decals.py** — 3D 박스 투영 표면 데칼. 정규직교 기저 `(normal, direction)`, `depth`
+  **0.25–1.2m 클램프**, `grow=0.45` · `fade_s=2.0` · `hard=0.8` · `bump=0.35` · `wet`/`dry_to=0.25`,
+  `cap=1024` 링 버퍼(용량 15/16에서 오래된 것 미리 페이드), `persistent=True`(cumulative_damage 흉터는
+  버퍼 밖). **물리 표면 바인딩 필수**: `host_id` + `surface_type`(`floor|wall|shutter|prop|slope`)이 없거나
+  등록한 `Surface` 평면/법선/경계에서 벗어나면 `UnboundDecalError`(또는 `allow_unbound=True`면 `unbound`
+  플래그만 남기고 build 제외) — 떠 있는 데칼 금지. `exclude_characters=True`(기본)는 캐릭터 표면을 거부하고
+  화면 투영에서 캐릭터 스크린 영역과 겹치는 데칼을 `character_excluded` 로 표시한다.
+  `project_decal_world_to_screen(decal, lens_spec=, camera=, camera_convention="physical")` 가
+  choreo physical 카메라 규약(카메라 선택 키 `yaw_deg`/`pitch_deg` 팬·틸트)으로 3D 락된 UV 사각형 코너
+  4점((0,0),(1,0),(1,1),(0,1))을 px 로 투영한다. `build()` 는 원본 GPU 인스턴스 28-float 레이아웃.
+- **debris_sim.py** — 결정적 고정스텝 탄도 파편(`speed 3–7 m/s` · `spin 14` · `gravity 18` · `bounce 0.32` ·
+  `friction 0.62` · `sink 1.5s`, 시드 내장 LCG — 전역 `random` 무사용). 평면 표면목록(`alley_surfaces()` =
+  `alley_bottleneck` 바닥 `y=0` + 셔터 벽 `z=wall_z` + 좌우 벽, 경사 `slope` 포함)에 정확한 충돌점·법선을
+  계산하고, `on_land(position, speed, normal, surface)` 콜백과 함께 **그 착지 좌표에만** 표면 바인딩
+  `SurfaceDecal` 을 자동 발행한다(`DebrisSystem(surfaces=..., decal_system=DecalSystem(...))`).
+- **world_loop.py 연동(선택, 기존 동작 비파괴)** — `WorldState.decals`(기본 `[]`, JSON 안전)가 샷 end-state
+  → 다음 샷 start-state 로 이어진다. `WorldLoop.attach_decal_system(system)` / `set_decal_state()` /
+  `decal_state()` / `sync_decal_system()` / `restore_decal_system()`; `clip_gate_cards` 에 `decals_carried`.
+- 테스트: `python3 test_surface_decals.py` (51건, `python3 -S` 순수 stdlib 경로 포함).
+- MIT 출처: `LSP-Game-Studio/dream-engine` — `packages/engine/src/decals.ts` (blob `c457758f…`),
+  `packages/engine/src/debris.ts` (blob `447b2c9e…`), LICENSE MIT (Copyright (c) 2026 LSP Game Studio,
+  blob `a13b47a9…`).
