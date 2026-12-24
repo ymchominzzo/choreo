@@ -1,5 +1,27 @@
 # Choreo MCP 프로토타입
 
+> ## #0 WORLD_LOCK (최상위 불변 원칙 — 모든 샷·검증 규칙에 우선)
+>
+> **[#73372] 캐릭터 전체씬에서의 "공간시간위치흐름과 캐릭터 외형및소품변화흐름까지"고정.**
+> **[#73383] 대신 외형변화는 설계치(의도된상처등인지 아니면 트랜스폼인지 묻고정한뒤).**
+>
+> 1. **공간 · 시간 · 위치 · 흐름 고정** — 지속 개체 `N`(hero, e01~zN, props/scars, blade)은 컷을 넘어
+>    같은 3D 공간 `(x,y,z)` · 시간 `t` · 위치·방향/축 · 나가는 동작 벡터(outgoing motion vector)를 전체 씬 내내 유지한다.
+>    `world_loop.py`의 `WorldState` 연속성(텔레포트 없음 · 쓰러진 적 `down` 유지 · 흉터·파편 유지 · 예비대 섹터 투입)이 이 고정의 구현이다.
+> 2. **캐릭터 외형 및 소품 변화 흐름 고정** — 마모·찢김, 먼지·젖음, 상처·흉터, 칼집→발도→피 묻은 칼날, 셔터 찌그러짐→칼자국처럼 단조 변화만 이어진다.
+>    **계획되지 않은 외형·소품 드리프트는 금지.**
+> 3. **설계된 외형 변화만 허용 — 생성 전에 묻고 고정(제안 → 선택)** — 외형·소품 변화는 `appearance_prop_flow`로 먼저 묻고 잠근다:
+>    `{"mode": "cumulative_damage"}`(의도된 상처·먼지·찢어짐·젖음·발도/혈흔 등 단조 누적 변화) 또는
+>    `{"mode": "intentional_transform"}`(의도된 변신·각성·복장 교체 등 설계된 트랜스폼). 선언되지 않은 변화는 전부 드리프트로 본다.
+> 4. **연출·카메라는 같은 월드를 어떻게 찍을지뿐** — 카메라 위치·렌즈·앵글·컷 타이밍만 바꾼다. 컷마다 새 월드를 다시 그리지 않는다.
+> 5. **단독 T2V 금지(다중 컷 액션 시퀀스 기본값)** — 마스터 개체/환경 앵커 + **I2V 체이닝**(직전 샷 끝 프레임 또는 잠긴 월드 앵커, 기본 `generation_mode="i2v_chained"`).
+>
+> ## #0.5 ACTION_SPEED_FLOOR (기본 동작 배속)
+>
+> - AI 영상 기준 `1.0×`는 **의도한 슬로 모션처럼 보인다**.
+> - 전투·액션 샷은 기본 `playback_speed_x` **`1.5×–2.5×`**(돌발·휘두르기·타격은 최대 **`3.0×`**) + 코어 트림.
+> - `1.0×` 이하는 명시적 의도 슬로 모션 비트(`intentional_slowmo=True`)뿐이다. `ShotStep.playback_speed_x` 기본값 `2.0`, 하한 미달은 `intentional_slowmo=True` 없이 `ValueError`.
+
 동작 설계 언어 엔진의 MCP 서버 프로토타입. 설계: `../motion-lang-design-20261218.md`
 구현: Python + 공식 `mcp` 패키지 2.3.0 (`vendor/`에 로컬 설치, stdio 전송).
 선택 이유: 환경에서 설치·실행 검증됨. Node SDK는 검증하지 않음.
@@ -994,12 +1016,15 @@ Shot N 의 end-state 가 Shot N+1 의 start-state 로 자동 바인딩된다(쓰
   (`suggested`, `reason`, `options`: 4개 프리셋 + `recommended`)을 돌려준다. `suggest_directing_preset(enemy_count,
   terrain_width_m, stylized)` 로 먼저 제안만 받을 수도 있다.
 - 스펙: `{"preset"?, "protagonist"? | "initial_state"?, "enemies"?, "reserve_enemy_ids"?, "terrain_width_m"?,
-  "stylized"?, "shots": [{"shot_id", "duration_s", "events", "preset"?, "chokepoint"?}]}`. 이벤트: `move`·`hit`·`defeat`·
+  "stylized"?, "shots": [{"shot_id", "duration_s", "events", "preset"?, "chokepoint"?, "playback_speed_x"?, "generation_mode"?, "intentional_slowmo"?, "appearance_prop_flow"?}]}`. 이벤트: `move`·`hit`·`defeat`·
   `enter`·`mark`·`plant`·`payoff`·`stillness`·`ending_hook`·`phase_shift`·`escalation`·`aftermath`·`revive`.
 - 검증 코드: `SECTOR_CAP_EXCEEDED` · `FRONT_ACTIVE_CAP_EXCEEDED` · `CHOKEPOINT_OUT_OF_BOUNDS` ·
   `CONTINUITY_TELEPORT` · `DEAD_ENTITY_ACTED` (+ `ESCALATION_REGRESSION`, `PHASE_SHIFT_WITHOUT_STEP` 등).
 - 내보내기: `WorldLoop.to_story_contract_beats()` → `story-integrity.check_beat_contract(beats)` 호환 비트
-  (카메라·hex·dB·Hz 없음), `to_clip_gate_cards()` → `prev_end_state`/`start_state`/`active_enemy_count`/`ending_hook`/`scars_carried`.
+  (카메라·hex·dB·Hz 없음), `to_clip_gate_cards()` → `prev_end_state`/`start_state`/`active_enemy_count`/`ending_hook`/`scars_carried`
+  + #0 메타데이터 `entity_lock`(잠근 월드: `locked_entities`·`prev_shot_id`·`anchor`) · `generation_mode`(기본 `i2v_chained`) ·
+  `playback_speed_x`(기본 `2.0`, #0.5 하한 `1.5×`) · `intentional_slowmo` · 선택 `appearance_prop_flow`.
+  `film-pipeline-mcp` `clip_gate_check`의 `entity_lock_missing`/`action_speed_too_slow`가 이 필드를 읽는다.
 - MCP 인자: `spec`(JSON 문자열), `preset`(빈 문자열 = 미선택 → 제안).
 
 ## BVH 출력 (previz_3d.py, 2026-12-24)

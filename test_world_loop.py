@@ -1172,6 +1172,156 @@ class TestStoryIntegrityInterop(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 5b. #0 WORLD_LOCK + #0.5 ACTION_SPEED_FLOOR metadata (pure stdlib)
+# ---------------------------------------------------------------------------
+
+
+class TestWorldLockAndActionSpeedFloor(unittest.TestCase):
+    """#0 WORLD_LOCK 메타데이터 + #0.5 ACTION_SPEED_FLOOR 배속 하한."""
+
+    def test_shot_step_non_breaking_defaults(self):
+        shot = wl.ShotStep("s1", 1.0)
+        self.assertEqual(shot.playback_speed_x, 2.0)
+        self.assertEqual(shot.generation_mode, "i2v_chained")
+        self.assertFalse(shot.intentional_slowmo)
+        self.assertIsNone(shot.appearance_prop_flow)
+        d = shot.to_dict()
+        self.assertEqual(d["playback_speed_x"], 2.0)
+        self.assertEqual(d["generation_mode"], "i2v_chained")
+        self.assertFalse(d["intentional_slowmo"])
+        self.assertIsNone(d["appearance_prop_flow"])
+
+    def test_speed_floor_rejects_below_1_5_without_slowmo_flag(self):
+        for speed in (1.0, 1.2, 1.49, 0.5):
+            with self.assertRaises(ValueError) as ctx:
+                wl.ShotStep("s1", 1.0, playback_speed_x=speed)
+            self.assertIn("action speed floor", str(ctx.exception))
+            self.assertIn("intentional_slowmo", str(ctx.exception))
+
+    def test_speed_floor_accepts_1_5_to_peak(self):
+        for speed in (1.5, 2.0, 2.5, 3.0):
+            shot = wl.ShotStep("s1", 1.0, playback_speed_x=speed)
+            self.assertEqual(shot.playback_speed_x, float(speed))
+
+    def test_intentional_slowmo_allows_below_floor(self):
+        for speed in (1.0, 0.5, 0.25):
+            shot = wl.ShotStep("s1", 1.0, playback_speed_x=speed,
+                               intentional_slowmo=True)
+            self.assertEqual(shot.playback_speed_x, float(speed))
+            self.assertTrue(shot.intentional_slowmo)
+        with self.assertRaises(ValueError):
+            wl.ShotStep("s1", 1.0, playback_speed_x=1.0,
+                        intentional_slowmo="yes")
+
+    def test_invalid_speed_values_raise(self):
+        for bad in (0, -2.0, "fast", True, float("nan")):
+            with self.assertRaises(ValueError):
+                wl.ShotStep("s1", 1.0, playback_speed_x=bad)
+
+    def test_generation_mode_validation_and_from_dict(self):
+        shot = wl.ShotStep("s1", 1.0, generation_mode="I2V_CHAINED")
+        self.assertEqual(shot.generation_mode, "i2v_chained")
+        with self.assertRaises(ValueError):
+            wl.ShotStep("s1", 1.0, generation_mode="")
+        with self.assertRaises(ValueError):
+            wl.ShotStep("s1", 1.0, generation_mode="magic")
+        # from_dict defaults + aliases
+        d = wl.ShotStep.from_dict({"shot_id": "s1", "duration_s": 1.0})
+        self.assertEqual(d.playback_speed_x, 2.0)
+        self.assertEqual(d.generation_mode, "i2v_chained")
+        self.assertFalse(d.intentional_slowmo)
+        d2 = wl.ShotStep.from_dict({
+            "shot_id": "s2", "duration_s": 2.0,
+            "speed_multiplier": 3.0, "generation_mode": "i2v",
+            "intentional_slowmo": True,
+            "appearance_prop_flow": "cumulative_damage",
+        })
+        self.assertEqual(d2.playback_speed_x, 3.0)
+        self.assertEqual(d2.generation_mode, "i2v")
+        self.assertTrue(d2.intentional_slowmo)
+        self.assertEqual(d2.appearance_prop_flow["mode"], "cumulative_damage")
+        with self.assertRaises(ValueError):
+            wl.ShotStep.from_dict({"shot_id": "s3", "duration_s": 1.0,
+                                   "playback_speed_x": 1.0})
+
+    def test_appearance_prop_flow_planned_modes(self):
+        for mode in ("cumulative_damage", "intentional_transform"):
+            shot = wl.ShotStep("s1", 1.0, appearance_prop_flow={"mode": mode})
+            self.assertEqual(shot.appearance_prop_flow["mode"], mode)
+            shot2 = wl.ShotStep("s1", 1.0, appearance_prop_flow=mode)
+            self.assertEqual(shot2.appearance_prop_flow["mode"], mode)
+        for bad in ("unplanned", "", 3, ["cumulative_damage"]):
+            with self.assertRaises(ValueError):
+                wl.ShotStep("s1", 1.0, appearance_prop_flow=bad)
+
+    def test_clip_gate_cards_carry_world_lock_and_speed_metadata(self):
+        loop = wl.WorldLoop(state=_hero_state([(0.0, 0.0, 1.0)]),
+                            preset="unrestricted")
+        shots = [
+            wl.ShotStep("s1", 1.5, playback_speed_x=2.0,
+                        appearance_prop_flow={"mode": "cumulative_damage"}),
+            wl.ShotStep("s2", 1.5, playback_speed_x=3.0,
+                        generation_mode="i2v"),
+            wl.ShotStep("s3", 1.5, playback_speed_x=1.0,
+                        intentional_slowmo=True),
+        ]
+        loop.run(shots)
+        cards = loop.to_clip_gate_cards()
+        self.assertEqual(len(cards), 3)
+        for i, card in enumerate(cards):
+            self.assertEqual(card["playback_speed_x"],
+                             shots[i].playback_speed_x)
+            self.assertEqual(card["generation_mode"],
+                             shots[i].generation_mode)
+            self.assertEqual(card["intentional_slowmo"],
+                             shots[i].intentional_slowmo)
+            self.assertEqual(card["seq_index"], card["shot_index"])
+            lock = card["entity_lock"]
+            self.assertEqual(lock["source"], "world_loop")
+            self.assertEqual(lock["shot_id"], shots[i].shot_id)
+            self.assertEqual(lock["locked_entities"], ["e01", "hero"])
+            if i == 0:
+                self.assertIsNone(lock["prev_shot_id"])
+                self.assertEqual(lock["anchor"], "s1:master_anchor")
+            else:
+                self.assertEqual(lock["prev_shot_id"], shots[i - 1].shot_id)
+                self.assertEqual(lock["anchor"], f"{shots[i - 1].shot_id}:end_frame")
+        # default cards keep i2v_chained + 2.0x; planned flow rides along
+        default_cards = build_demo_loop().to_clip_gate_cards()
+        self.assertEqual(len(default_cards), 6)
+        for card in default_cards:
+            self.assertEqual(card["generation_mode"], "i2v_chained")
+            self.assertEqual(card["playback_speed_x"], 2.0)
+            self.assertFalse(card["intentional_slowmo"])
+            self.assertIn("entity_lock", card)
+            self.assertIsNone(card["appearance_prop_flow"])
+        self.assertEqual(cards[0]["appearance_prop_flow"],
+                         {"mode": "cumulative_damage"})
+        json.dumps(cards)  # JSON-serialisable
+
+    def test_spec_runner_passes_speed_and_mode_through(self):
+        spec = {
+            "protagonist": {"id": "hero", "pos": [0.0, 0.0, 0.0]},
+            "enemies": [{"id": "e1", "pos": [0.0, 0.0, 1.0]}],
+            "shots": [
+                {"shot_id": "s1", "duration_s": 1.0,
+                 "playback_speed_x": 2.5,
+                 "appearance_prop_flow": {"mode": "intentional_transform"}},
+                {"shot_id": "s2", "duration_s": 1.0,
+                 "playback_speed_x": 0.5, "intentional_slowmo": True},
+            ],
+        }
+        out = wl.run_world_loop_spec(spec, preset="unrestricted")
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["clip_gate_cards"][0]["playback_speed_x"], 2.5)
+        self.assertEqual(
+            out["clip_gate_cards"][0]["appearance_prop_flow"],
+            {"mode": "intentional_transform"})
+        self.assertEqual(out["clip_gate_cards"][1]["playback_speed_x"], 0.5)
+        self.assertTrue(out["clip_gate_cards"][1]["intentional_slowmo"])
+
+
+# ---------------------------------------------------------------------------
 # 6. MCP server tool wrapper (optional mcp package)
 # ---------------------------------------------------------------------------
 

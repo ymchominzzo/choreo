@@ -5,6 +5,36 @@
 루프로 만들고 결합**하는 연출 층의 순수 표준 라이브러리 모듈이다.
 `server.py` 의 무상태 MCP 도구 `choreo_world_loop_validate` 가 이 모듈을 부른다.
 
+#0 WORLD_LOCK (최상위 불변 원칙 — 모든 샷·검증 규칙에 우선)
+----------------------------------------------------------------
+[#73372] 캐릭터 전체씬에서의 "공간시간위치흐름과 캐릭터 외형및소품변화흐름까지"고정.
+[#73383] 대신 외형변화는 설계치(의도된상처등인지 아니면 트랜스폼인지 묻고정한뒤).
+
+* **공간 · 시간 · 위치 · 흐름 고정** — 지속 개체 `N`(`hero`, `e01`~`zN`,
+  props/scars, blade)은 컷을 넘어 같은 3D 공간 `(x,y,z)` · 시간 `t` ·
+  위치·방향/축 · 나가는 동작 벡터(outgoing motion vector)를 전체 씬 내내
+  유지한다. 이 모듈의 `WorldState` 연속성(텔레포트 없음, 쓰러진 적 `down`
+  유지, 흉터·파편 유지, 예비대 섹터 투입)이 그 구현이다.
+* **캐릭터 외형 및 소품 변화 흐름 고정** — 마모·찢김, 먼지·젖음, 상처·흉터,
+  칼집→발도→피 묻은 칼날, 셔터 찌그러짐→칼자국처럼 **단조 변화만** 이어진다.
+  **계획되지 않은 외형·소품 드리프트는 금지.** 설계된 외형 변화만 허용하며,
+  생성 전에 **제안 → 선택**으로 "의도된 상처인지 트랜스폼인지" 먼저 묻고
+  고정한다 — `appearance_prop_flow: {"mode": "cumulative_damage" |
+  "intentional_transform"}` (선택 필드, `ShotStep.appearance_prop_flow`).
+* **연출·카메라는 같은 잠근 월드를 어떻게 찍을지뿐** — 카메라 위치·렌즈·
+  앵글·컷 타이밍만 바뀐다. 컷마다 새 월드를 다시 그리지 않는다.
+* **다중 컷 액션 시퀀스의 단독 T2V 금지(기본값)** — 마스터 개체/환경 앵커 +
+  **I2V 체이닝**(직전 샷 끝 프레임 또는 잠근 월드 앵커,
+  기본 `generation_mode="i2v_chained"`).
+
+#0.5 ACTION_SPEED_FLOOR (기본 동작 배속)
+----------------------------------------
+* AI 영상 기준 `1.0×`는 **의도한 슬로 모션처럼 보인다**.
+* 전투·액션 샷은 기본 `playback_speed_x` **`1.5×–2.5×`**(돌발·휘두르기·
+  타격은 최대 **`3.0×`**) + 코어 트림. `ShotStep.playback_speed_x` 기본값은
+  `2.0`이며, `1.5×` 미만은 명시적 의도 슬로 모션 비트
+  (`intentional_slowmo=True`) 없으면 `ValueError`.
+
 설계 원칙
 ----------
 * **연출조건은 선택(preset)이다 — 강제 글로벌 규칙이 아니다.**
@@ -28,7 +58,8 @@
 * `WorldState` — 샷을 넘어 이어지는 월드 상태(`entities`, `reserve_enemy_ids`,
   `scars_and_debris`, `phase_step`, `loop_index`, `callbacks`).
 * `ShotStep` — 한 샷의 정의(`shot_id`, `duration_s`, `events`, `chokepoint`,
-  `preset`, `camera_convention`). `preset` 은 샷마다 바꿀 수 있다.
+  `preset`, `camera_convention`, `playback_speed_x`, `generation_mode`,
+  `intentional_slowmo`, `appearance_prop_flow`). `preset` 은 샷마다 바꿀 수 있다.
 * `WorldLoop` — 샷 순서 실행기. `step(shot)` / `run(shots)`,
   `select_preset(name, **overrides)`, `to_story_contract_beats()`,
   `to_clip_gate_cards()`.
@@ -76,7 +107,9 @@ from dataclasses import dataclass, field
 
 __all__ = [
     "LOOP_SCHEMA", "HP_STATES", "ROLES", "DIRECTING_PRESETS", "PRESET_ALIASES",
-    "VALID_PRESETS", "ChokepointSpec", "WorldState", "ShotStep", "WorldLoop",
+    "VALID_PRESETS", "ACTION_SPEED_FLOOR", "ACTION_SPEED_RECOMMENDED",
+    "ACTION_SPEED_PEAK", "GENERATION_MODES", "APPEARANCE_PROP_FLOW_MODES",
+    "ChokepointSpec", "WorldState", "ShotStep", "WorldLoop",
     "normalize_preset", "suggest_directing_preset", "run_world_loop_spec",
     "initial_state_from_spec",
 ]
@@ -84,6 +117,13 @@ __all__ = [
 LOOP_SCHEMA = "choreo-world-loop/1"
 HP_STATES = ("ok", "winded", "injured", "down")
 ROLES = ("protagonist", "ally", "enemy")
+# #0.5 ACTION_SPEED_FLOOR — AI 1.0× baseline reads like slow motion.
+ACTION_SPEED_FLOOR = 1.5
+ACTION_SPEED_RECOMMENDED = (1.5, 2.5)
+ACTION_SPEED_PEAK = 3.0
+# #0 WORLD_LOCK — generation mode & planned appearance/prop change flow.
+GENERATION_MODES = ("i2v_chained", "i2v", "t2v")
+APPEARANCE_PROP_FLOW_MODES = ("cumulative_damage", "intentional_transform")
 _HP_ORDER = {name: i for i, name in enumerate(HP_STATES)}
 _SPEC_FIELDS = ("width_m", "x_min", "x_max", "max_simultaneous_360",
                 "max_front_active", "angular_sector_deg", "front_band_m")
@@ -531,7 +571,18 @@ class WorldState:
 
 @dataclass
 class ShotStep:
-    """한 샷의 정의. `preset` / `chokepoint` 를 샷마다 바꿀 수 있다."""
+    """한 샷의 정의. `preset` / `chokepoint` 를 샷마다 바꿀 수 있다.
+
+    #0 WORLD_LOCK / #0.5 ACTION_SPEED_FLOOR 메타데이터(기본값은 비파괴):
+    * `playback_speed_x` — 기본 `2.0`(권장 `1.5–2.5`, 돌발·타격 최대 `3.0`).
+      `1.5` 미만은 `intentional_slowmo=True` 일 때만 허용(AI 1.0×는 의도한
+      슬로 모션처럼 보인다).
+    * `generation_mode` — 기본 `"i2v_chained"`(직전 샷 끝 프레임/월드 앵커
+      체이닝). 다중 컷 액션 시퀀스의 단독 `"t2v"` 금지.
+    * `appearance_prop_flow` — 선택. 설계된 외형·소품 변화를 생성 전에 묻고
+      고정한 결과(`{"mode": "cumulative_damage" | "intentional_transform"}`).
+      선언 없는 외형·소품 드리프트는 금지.
+    """
 
     shot_id: str
     duration_s: float = 2.0
@@ -539,6 +590,10 @@ class ShotStep:
     chokepoint: ChokepointSpec | None = None
     preset: str | None = None
     camera_convention: str | None = None
+    playback_speed_x: float = 2.0
+    generation_mode: str = "i2v_chained"
+    intentional_slowmo: bool = False
+    appearance_prop_flow: dict | None = None
 
     def __post_init__(self):
         if not isinstance(self.shot_id, str) or not self.shot_id.strip():
@@ -553,6 +608,39 @@ class ShotStep:
         if self.camera_convention is not None \
                 and self.camera_convention not in ("physical", "legacy"):
             raise ValueError("camera_convention must be 'physical', 'legacy' or None")
+        if not isinstance(self.intentional_slowmo, bool):
+            raise ValueError("intentional_slowmo must be a bool")
+        self.playback_speed_x = _num(
+            self.playback_speed_x, "playback_speed_x", positive=True)
+        if self.playback_speed_x < ACTION_SPEED_FLOOR and not self.intentional_slowmo:
+            raise ValueError(
+                f"playback_speed_x={self.playback_speed_x:g} is below the "
+                f"{ACTION_SPEED_FLOOR:g}× action speed floor — the AI 1.0× baseline "
+                "reads like intentional slow motion; use 1.5–2.5× (peak 3.0×) "
+                "or set intentional_slowmo=True for a deliberate slow-motion beat")
+        if not isinstance(self.generation_mode, str) or not self.generation_mode.strip():
+            raise ValueError("generation_mode must be a non-empty string")
+        mode = self.generation_mode.strip().lower()
+        if mode not in GENERATION_MODES:
+            raise ValueError(
+                f"generation_mode must be one of {GENERATION_MODES}")
+        self.generation_mode = mode
+        if self.appearance_prop_flow is not None:
+            flow = self.appearance_prop_flow
+            if isinstance(flow, str):
+                flow = {"mode": flow}
+            if not isinstance(flow, dict):
+                raise ValueError(
+                    "appearance_prop_flow must be a dict, mode string or None")
+            flow_mode = flow.get("mode")
+            if not isinstance(flow_mode, str) \
+                    or flow_mode.strip().lower() not in APPEARANCE_PROP_FLOW_MODES:
+                raise ValueError(
+                    "appearance_prop_flow.mode must be one of "
+                    f"{APPEARANCE_PROP_FLOW_MODES}")
+            flow = copy.deepcopy(flow)
+            flow["mode"] = flow_mode.strip().lower()
+            self.appearance_prop_flow = flow
         if not isinstance(self.events, (list, tuple)):
             raise ValueError("events must be a list of dicts")
         clean = []
@@ -568,6 +656,9 @@ class ShotStep:
             return data
         if not isinstance(data, dict):
             raise ValueError("shot must be a dict")
+        slowmo = data.get("intentional_slowmo", False)
+        if slowmo is None:
+            slowmo = False
         return cls(
             shot_id=data.get("shot_id", ""),
             duration_s=data.get("duration_s", 2.0),
@@ -575,6 +666,11 @@ class ShotStep:
             chokepoint=data.get("chokepoint"),
             preset=data.get("preset"),
             camera_convention=data.get("camera_convention"),
+            playback_speed_x=data.get("playback_speed_x",
+                                    data.get("speed_multiplier", 2.0)),
+            generation_mode=data.get("generation_mode", "i2v_chained"),
+            intentional_slowmo=slowmo,
+            appearance_prop_flow=data.get("appearance_prop_flow"),
         )
 
     def to_dict(self):
@@ -585,6 +681,10 @@ class ShotStep:
             "chokepoint": self.chokepoint.to_dict() if self.chokepoint else None,
             "preset": self.preset,
             "camera_convention": self.camera_convention,
+            "playback_speed_x": self.playback_speed_x,
+            "generation_mode": self.generation_mode,
+            "intentional_slowmo": self.intentional_slowmo,
+            "appearance_prop_flow": copy.deepcopy(self.appearance_prop_flow),
         }
 
 
@@ -1315,20 +1415,50 @@ class WorldLoop:
         return f"aftermath of {prev_shot_id}: {tail}"
 
     def to_clip_gate_cards(self):
-        """샷별 연속성 카드 — prev_end_state == start_state 가 다음 샷의 계약."""
+        """샷별 연속성 카드 — prev_end_state == start_state 가 다음 샷의 계약.
+
+        #0 WORLD_LOCK / #0.5 ACTION_SPEED_FLOOR 메타데이터를 실은다(기본값
+        비파괴): `entity_lock`(잠근 월드 — 개체 목록·직전 샷 id·앵커 참조),
+        `generation_mode`(기본 `i2v_chained`), `playback_speed_x`(기본 `2.0`),
+        `intentional_slowmo`, 선택 `appearance_prop_flow`.
+        `film-pipeline-mcp` `clip_gate_check` 의 `entity_lock_missing` /
+        `action_speed_too_slow` 가 이 필드를 읽는다.
+        """
         cards = []
         for i, res in enumerate(self.results):
+            shot = self._shots[i] if i < len(self._shots) else None
             prev = None if i == 0 else copy.deepcopy(self.results[i - 1]["end_state"])
+            prev_shot_id = self.results[i - 1]["shot_id"] if i > 0 else None
+            start_state = res["start_state"]
+            locked_entities = sorted(start_state.get("entities", {}))
+            anchor = (f"{prev_shot_id}:end_frame" if prev_shot_id
+                      else f"{res['shot_id']}:master_anchor")
             cards.append({
                 "shot_id": res["shot_id"],
                 "shot_index": res["shot_index"],
+                "seq_index": res["shot_index"],
                 "duration_s": res["duration_s"],
                 "preset": res.get("selected_preset"),
                 "status": res["status"],
                 "passed": res["passed"],
                 "prev_end_state": prev,
-                "start_state": copy.deepcopy(res["start_state"]),
+                "start_state": copy.deepcopy(start_state),
                 "end_state": copy.deepcopy(res["end_state"]),
+                "entity_lock": {
+                    "source": "world_loop",
+                    "shot_id": res["shot_id"],
+                    "prev_shot_id": prev_shot_id,
+                    "anchor": anchor,
+                    "locked_entities": locked_entities,
+                },
+                "generation_mode": (shot.generation_mode if shot is not None
+                                    else "i2v_chained"),
+                "playback_speed_x": (shot.playback_speed_x if shot is not None
+                                     else 2.0),
+                "intentional_slowmo": (shot.intentional_slowmo
+                                       if shot is not None else False),
+                "appearance_prop_flow": (copy.deepcopy(shot.appearance_prop_flow)
+                                         if shot is not None else None),
                 "active_enemy_count": res["active_enemy_count"],
                 "front_active_count": res["front_active_count"],
                 "reserve_remaining": res["reserve_remaining"],
