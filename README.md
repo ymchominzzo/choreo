@@ -26,12 +26,15 @@ python3 test_vector_layers.py   # 벡터 층(스타일·배경·카메라) 엔�
 python3 test_action_blocking.py  # 실사 액션 블로킹(진영·인물고정·임의이동·물리 인과·off-hand) 린트·컴파일 테스트 (vendor 불필요)
 python3 test_motion_chain.py  # 운동 사슬·동작 분해·프리비즈→키프레임 역추출 루프 린트·컴파일 테스트 (vendor 불필요)
 python3 test_gnm_bridge.py     # GNM 선택 모듈(gnm_bridge·pose_sheet·link_peaks) 테스트 — stdlib 17건 + GNM 통합(환경 있을 때)
+python3 test_controlnet_export.py  # ControlNet 가이드(OpenPose·Depth·Normal·Silhouette·ID 마스크·칼날 Z-버퍼) 테스트 (vendor 불필요, Pillow/NumPy 선택)
+python3 test_previz_bundle.py   # 무상태 3D 프리비즈 번들(choreo_previz_bundle) 테스트
+python3 test_previz_3d.py       # BVH 출력(네이티브 회전 채널 포함) 테스트
 ```
 
 MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 (server.py가 vendor 경로를 스스로 추가하므로 PYTHONPATH 불필요).
 
-## 도구 5개
+## 도구 12개
 
 | 도구 | 인자 | 역할 |
 |---|---|---|
@@ -40,8 +43,15 @@ MCP 클라이언트 설정 예시: command=`python3`, args=`[".../server.py"]`
 | `inspect` | 없음 | 커밋된 씬 상태·이벤트·lint 조회 |
 | `tx` | `action=snapshot\|restore\|list`, `name` | 스냅샷 관리 |
 | `export` | `path`, `lens`, `style`, `passes` (전부 선택) | 타임라인 JSON + 렌즈 투영 프레임. `style`=팩 이름으로 export 시점 교체, `passes=previz`면 skeleton/depth/pose/clay 패스 추가 |
+| `vector_layer_presets` | `name` (선택) | 벡터 층 장르 프리셋 목록/선언 JSON |
+| `vector_layers_lint` | `declaration`, `preset`, `dial` | 벡터 층 선언 린트(verdict/1) |
+| `vector_layers_eval` | `declaration`, `preset`, `frames`, `fps`, `dial`, `inputs`, `include_series` | 벡터 층 궤적 시뮬레이션+지표 |
+| `vector_layers_compile` | `declaration`, `preset`, `scene` | 벡터 층 프롬프트 조각·체크리스트 |
+| `action_blocking_lint` | `text`, `declaration`, `cast_names` | 액션 블로킹 산문 스캔(`blocking_prompt_*`) + 구조 선언 `validate_blocking` |
+| `action_blocking_compile` | `declaration` | `blocking-compile/1` 프롬프트 조각·손실 기록 |
+| `choreo_previz_bundle` | `spec`, `out_dir`, `passes`, `camera_convention`, `width`, `height`, `format`, `occlusion_margin_m` | 무상태 3D 프리비즈 번들 — ControlNet 가이드 PNG(OpenPose·Depth·Normal·ID 마스크·blade) + BVH + 매니페스트 |
 
-벡터 층 도구 4개(`vector_layer_presets`, `vector_layers_lint`, `vector_layers_eval`, `vector_layers_compile`)가 2026-12-19에 추가됐다 — 아래 "벡터 층 엔진" 절 참고.
+벡터 층 도구 4개·액션 블로킹 도구 2개는 2026-12-19에, `choreo_previz_bundle`은 2026-12-24에 추가됐다 — 아래 각 절 참고.
 
 ## DSL 부분집합 (실제 파싱되는 것만)
 
@@ -924,6 +934,81 @@ prompt_compile 등)는 계속 표준 라이브러리만 쓴다. 선택 모듈이
   physical/legacy), `det(R)=+1`·거울 `S_x·R·S_x` 손방향(handedness), world-only·형식 오류·폴백).
 - **한계**: GNM Body는 2026-12-21 공개 프리뷰(API·가중치 버전 변동 가능). 포즈 보정 없음(LBS 과굽힘
   부피 손실 가능), 관절 한계값 없음(한계표는 우리 쪽 정의 필요), 영상→Body 포즈 추정기 없음(포즈 벡터는
-  직접 저작·외부 피팅). `blade_tip` 길이 0.9m·양 어깨 채널·직교 합 규칙은 가정값이다. choreo 화면
-  규약(+x 화면 오른쪽, 물리 카메라 대비 좌우 반전)은 그대로 승계한다 — 실제 촬영 카메라처럼 좌우를
-  맞추려면 choreo 전체 화면 규약을 바꿔야 하는 별개 사안이다.
+  직접 저작·외부 피팅). `blade_tip` 길이 0.9m·양 어깨 채널·직교 합 규칙은 가정값이다. `pose_sheet.project_track`
+  기본값은 legacy(좌우 반전)지만, `controlnet_export`·`previz_bundle`·`previz_3d`는 기본
+  `camera_convention="physical"`(좌우 비반전)으로 내보낸다 — 아래 "3D 프리비즈·ControlNet 가이드" 절 참고.
+
+## 3D 프리비즈·ControlNet 가이드 (controlnet_export.py, 2026-12-24)
+
+`gnm-pose-track/1`(64관절 `world_joints[T][64][3]` m + 회전 채널 `local_rotations_xyzw`·`world_rotations_xyzw`)을
+2D ControlNet 가이드로 변환한다. 투영·키포인트·데이터 패스는 표준 라이브러리로 동작하고, PNG 렌더링은
+선택적 Pillow, 메시/삼각형 Z-버퍼 래스터화는 선택적 NumPy 가속(관절 캡슐 폴백은 stdlib).
+
+- **OpenPose**: `export_openpose_data`·`render_openpose_png`(COCO-18·BODY_25). GNM 실측 관절 이름만 쓰고 없는
+  키포인트(귀·작은발가락·뒤꿈치)는 `None`. 무기 선은 섞지 않고 `render_blade_line_png`로 분리한다.
+- **Silhouette**: `render_silhouette_png` — 흰 실루엣/검정 배경 이진 마스크(메시 삼각형 또는 관절 캡슐 폴백,
+  `entities=`로 멀티캐릭터 합집합).
+- **공유 Z-버퍼**: `rasterize_scene`가 장면 전체를 하나의 Z-버퍼로 래스터화해 `depth_m`(m, 배경=inf)·
+  `normal_rgb`(카메라 공간 법선)·`entity_id`(0=배경, 1..=엔티티)를 낸다.
+  - `render_depth_png` — ControlNet Depth(근거리=흰색, 원거리=검정, 배경=0; 8/16-bit).
+  - `render_normal_png` — 카메라 공간 법선 RGB(`(n+1)*127.5`; +X=화면 오른쪽 R, +Y=위 G, +Z=카메라 쪽 B, 양면).
+  - `render_id_mask_png` — 엔티티별 ID 마스크 `L`(앞 엔티티가 뒤 엔티티를 정확히 잘라냄).
+- **멀티캐릭터 가림**: `export_openpose_scene_data`·`render_openpose_scene_png` 기본 `mask_occluded=True`,
+  `occlusion_margin_m=0.12`(m) — 키포인트 화소의 Z-버퍼 최근접 엔티티가 다른 엔티티이고 그 깊이가
+  `keypoint_depth - occlusion_margin_m`보다 가까우면 가린 키포인트를 `None`으로 지운다(앞사람을 뚫고 그려지는
+  유령 팔다리 방지). `False`면 엑스레이 디버그(`occluded` 플래그만 기록, `keypoints_raw`·`depths_m`는 항상 보존).
+- **칼날 Z-버퍼**: 엔티티의 `"blade": {"start":[x,y,z], "end":[x,y,z], "radius_m":0.02}`(엔티티-로컬 GNM 월드,
+  `offset`은 래스터 시 가산) 또는 트랙의 `links.<name>.point.kind == "blade_tip"`(`hand`·`aim`·`length_m`)이 있으면
+  손 관절→칼끝 원기둥 캡슐(기본 반지름 0.02m, `blade_radius_m`로 조정)을 같은 Z-버퍼에 래스터화한다
+  (`blade_mask`·`blade_pixels`·`blade_entity_ids`). `render_blade_layer_occluded_png`가 앞 엔티티가 가린 칼날
+  픽셀을 지운 별도 블레이드 레이어를 낸다. 단일 `track=` 경로는 기존 출력 보존을 위해 블레이드를 자동으로
+  넣지 않는다(`entities=[…]` 장면에서만).
+
+## 3D 프리비즈 번들 (previz_bundle.py · `choreo_previz_bundle`, 2026-12-24)
+
+무상태(stateless) MCP 도구 — 커밋된 씬 상태를 읽지도 바꾸지도 않는다. 장면 스펙 JSON 하나와 출력 폴더로
+ControlNet 가이드 PNG 세트와 BVH를 쓰고 매니페스트(`choreo-previz-bundle/1`: 경로·`frame_count`·해상도·
+`camera_convention`·`occlusion_stats`·`files.bvh[i].rotation_source`·`warnings`·`skipped`)를 돌려준다.
+
+- 스펙: `{"entities": [{"name", "track" | "track_path", "offset": [x,y,z], "blade": {...} | "blade_radius_m"}],
+  "frames": [0,15,30] | "all", "lens": "standard35", "camera": {"pos":[x,y,z]}, "width", "height"}`.
+- 패스(생략 시 `openpose,depth,normal,bvh`): `openpose` · `depth` · `normal` · `id_mask` · `blade` · `bvh`.
+  파일은 `openpose_f0000.png`·`depth_f0000.png`·`normal_f0000.png`·`id_mask_f0000.png`·`blade_layer_f0000.png`·
+  `bvh_<entity>.bvh`.
+- 선택 의존성(Pillow/NumPy)이 없으면 해당 PNG 패스를 `skipped`에 사유와 함께 적고 계속한다(예외로 죽지 않음).
+- MCP 인자: `spec`, `out_dir`, `passes`, `camera_convention`(기본 `physical`), `width`, `height`, `format`(기본 `coco18`),
+  `occlusion_margin_m`(기본 0.12).
+
+## BVH 출력 (previz_3d.py, 2026-12-24)
+
+`gnm-pose-track/1` → 순수 stdlib BVH 텍스트(`HIERARCHY` + `MOTION`, Blender·Unity·Cascadeur용, 단위 cm·기본 `scale=100`).
+채널 순서 `Zrotation Xrotation Yrotation`(ZXY), 관절 회전은 `gnm_bridge` 회전 채널을 그대로 옮긴다.
+
+- **회전 소스 두 가지**: 트랙에 `local_rotations_xyzw`(또는 `world_rotations_xyzw`만 있어도 부모 체인으로 로컬 계산)가
+  있으면 실제 로컬 회전을 BVH 오일러로 직접 변환(`rotation_source = "native_local_rotations"`).
+  채널이 없는 예전 트랙은 `world_joints` 위치에서 최단호(swing) 복원(`"reconstructed_from_positions"`, 뼈축 트위스트 0).
+  형식이 깨진 채널은 ValueError(조용히 폴백하지 않음).
+- 공개 함수: `export_bvh(track, *, camera_convention="physical", root_offset=None, scale=100.0, rest_frame=0)`,
+  `export_bvh_info(...)`(메타데이터 포함), `track_rotation_source(track)`, `write_bvh(track, out_path, ..., info=dict)`.
+- 회전 채널 관례: 단위 쿼터니언 `[x,y,z,w]`, `world_aligned_local`(레스트 포즈에서 `W_j = I`, 클램프 없음).
+  `B_j(k) = M · W_j(k) · W_j(rest)^T · M^T`, `L_bvh_j = B_root | B_p^T B_j`; `M`은 GNM→choreo 점 변환
+  (`physical` = diag(1,1,−1), `legacy` = diag(−1,1,−1)). 반사여도 `det(M R M^T)=+1`.
+
+## 좌표·카메라 규약: `legacy` vs `physical` (2026-12-24)
+
+같은 DSL·카메라라도 어느 경로로 내보내느냐에 따라 **화면 좌우가 반대**가 된다.
+
+| 경로 | 기본 `camera_convention` | 화면 좌우 | 비고 |
+|---|---|---|---|
+| `engine.project`·`engine.build_frames`·`engine.export`·`pose_sheet.project_track` | `legacy` | +x = 화면 오른쪽(좌우 반전 거울상) | 기존 동작·기존 테스트 호환 |
+| `controlnet_export.*` | `physical` | 좌우 비반전(GNM +x=인물 왼쪽 유지 → 카메라를 마주 본 인물의 왼손이 화면 오른쪽) | 물리 핀홀 카메라 |
+| `previz_bundle.build_previz_bundle` · MCP `choreo_previz_bundle` | `physical` | 위와 같음 | 인자로 `legacy` 지정 가능 |
+| `previz_3d.export_bvh` | `physical` | 위와 같음(BVH 좌표 `M`) | `pose_sheet.project_track` 기본은 `legacy` |
+
+- 정확한 관계: GNM 월드 점을 `legacy`는 `(-x, y, -z)`, `physical`은 `(+x, y, -z)`로 choreo 월드에 옮긴 뒤
+  `engine.project()`(+x=화면 오른쪽)로 투영한다 — 같은 GNM 점의 화면 `px`가 `px_physical + px_legacy = 1920`으로
+  좌우 반전된다(세로·깊이 동일). 예: 월드 `A at(-0.95)`(x=-0.95)는 `engine.export`(legacy)에서 화면 왼쪽,
+  `physical` 경로에서는 좌우가 뒤집혀 화면 오른쪽에 온다.
+- 새 3D/ControlNet 작업은 `physical` 고정을 권장한다. `engine.export`/`project`를 통일하려면 `camera_convention`
+  인자 추가가 필요하지만 동작 변경이라 별도 결정 사안이다(이번 패치는 문서만).
+- 카메라는 **+z를 본다**(기본 `(0,2,-20)`), `zc<=0.01`은 `behind_camera`.
