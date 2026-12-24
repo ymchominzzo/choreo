@@ -16,11 +16,12 @@
 > 4. **연출·카메라는 같은 월드를 어떻게 찍을지뿐** — 카메라 위치·렌즈·앵글·컷 타이밍만 바꾼다. 컷마다 새 월드를 다시 그리지 않는다.
 > 5. **단독 T2V 금지(다중 컷 액션 시퀀스 기본값)** — 마스터 개체/환경 앵커 + **I2V 체이닝**(직전 샷 끝 프레임 또는 잠긴 월드 앵커, 기본 `generation_mode="i2v_chained"`).
 >
-> ## #0.5 ACTION_SPEED_FLOOR (기본 동작 배속)
+> ## #0.5 ACTION_SPEED_NATURAL (자연 동작 배속 — 2026-12-25 개정)
 >
-> - AI 영상 기준 `1.0×`는 **의도한 슬로 모션처럼 보인다**.
-> - 전투·액션 샷은 기본 `playback_speed_x` **`1.5×–2.5×`**(돌발·휘두르기·타격은 최대 **`3.0×`**) + 코어 트림.
-> - `1.0×` 이하는 명시적 의도 슬로 모션 비트(`intentional_slowmo=True`)뿐이다. `ShotStep.playback_speed_x` 기본값 `2.0`, 하한 미달은 `intentional_slowmo=True` 없이 `ValueError`.
+> - AI 생성의 자연스러운 재생 속도는 **`1.0–1.35×`(기본 `1.25–1.30×`)**. `1.35×` 초과는 비·옷자락·배경·주인공부터 좀비까지 함께 빨라지는 **전역 빨리감기** 경고(`GLOBAL_FAST_FORWARD`) — `intentional_fast_forward=True` 또는 `speed_ramp_effect=True` 로 명시한 비트만.
+> - **인접 컷 속도 연속성**: 연속 컷 배속 차이는 **`≤ 0.25×`**(램프/완화 또는 `intentional_speed_contrast=True` 제외) — `ADJACENT_SPEED_JUMP` 경고. `1.5× → 2.43×` 같은 속도 절벽 금지.
+> - 체감 속도는 균일 `setpts` 가 아니라 **코어 트림 · 컷 타이밍 · 임팩트 히트스톱/셰이크 · 휩 전환 · 디제틱 사운드 트랜지언트**로.
+> - `1.0×` 미만은 명시적 의도 슬로 모션 비트(`intentional_slowmo=True`) 없으면 `ValueError`. `ShotStep.playback_speed_x` 기본값 `1.25`.
 
 동작 설계 언어 엔진의 MCP 서버 프로토타입. 설계: `../motion-lang-design-20261218.md`
 구현: Python + 공식 `mcp` 패키지 2.3.0 (`vendor/`에 로컬 설치, stdio 전송).
@@ -1018,15 +1019,15 @@ Shot N 의 end-state 가 Shot N+1 의 start-state 로 자동 바인딩된다(쓰
   (`suggested`, `reason`, `options`: 4개 프리셋 + `recommended`)을 돌려준다. `suggest_directing_preset(enemy_count,
   terrain_width_m, stylized)` 로 먼저 제안만 받을 수도 있다.
 - 스펙: `{"preset"?, "protagonist"? | "initial_state"?, "enemies"?, "reserve_enemy_ids"?, "terrain_width_m"?,
-  "stylized"?, "shots": [{"shot_id", "duration_s", "events", "preset"?, "chokepoint"?, "playback_speed_x"?, "generation_mode"?, "intentional_slowmo"?, "appearance_prop_flow"?}]}`. 이벤트: `move`·`hit`·`defeat`·
+  "stylized"?, "shots": [{"shot_id", "duration_s", "events", "preset"?, "chokepoint"?, "playback_speed_x"?, "generation_mode"?, "intentional_slowmo"?, "intentional_fast_forward"?, "speed_ramp_effect"?, "intentional_speed_contrast"?, "appearance_prop_flow"?}]}`. 이벤트: `move`·`hit`·`defeat`·
   `enter`·`mark`·`plant`·`payoff`·`stillness`·`ending_hook`·`phase_shift`·`escalation`·`aftermath`·`revive`.
 - 검증 코드: `SECTOR_CAP_EXCEEDED` · `FRONT_ACTIVE_CAP_EXCEEDED` · `CHOKEPOINT_OUT_OF_BOUNDS` ·
   `CONTINUITY_TELEPORT` · `DEAD_ENTITY_ACTED` (+ `ESCALATION_REGRESSION`, `PHASE_SHIFT_WITHOUT_STEP` 등).
 - 내보내기: `WorldLoop.to_story_contract_beats()` → `story-integrity.check_beat_contract(beats)` 호환 비트
   (카메라·hex·dB·Hz 없음), `to_clip_gate_cards()` → `prev_end_state`/`start_state`/`active_enemy_count`/`ending_hook`/`scars_carried`
   + #0 메타데이터 `entity_lock`(잠근 월드: `locked_entities`·`prev_shot_id`·`anchor`) · `generation_mode`(기본 `i2v_chained`) ·
-  `playback_speed_x`(기본 `2.0`, #0.5 하한 `1.5×`) · `intentional_slowmo` · 선택 `appearance_prop_flow`.
-  `film-pipeline-mcp` `clip_gate_check`의 `entity_lock_missing`/`action_speed_too_slow`가 이 필드를 읽는다.
+  `playback_speed_x`(기본 `1.25`, #0.5 하한 `1.0×`·권장 `1.0–1.35×`) · `intentional_slowmo` · `intentional_fast_forward` · `speed_ramp_effect` · `intentional_speed_contrast` · 선택 `appearance_prop_flow`.
+  `film-pipeline-mcp` `clip_gate_check`의 `entity_lock_missing`/`action_speed_too_slow`/`global_fast_forward_excessive`/`speed_jump_cliff`가 이 필드를 읽는다.
 - MCP 인자: `spec`(JSON 문자열), `preset`(빈 문자열 = 미선택 → 제안).
 
 ## BVH 출력 (previz_3d.py, 2026-12-24)

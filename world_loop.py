@@ -27,13 +27,19 @@
   **I2V 체이닝**(직전 샷 끝 프레임 또는 잠근 월드 앵커,
   기본 `generation_mode="i2v_chained"`).
 
-#0.5 ACTION_SPEED_FLOOR (기본 동작 배속)
-----------------------------------------
-* AI 영상 기준 `1.0×`는 **의도한 슬로 모션처럼 보인다**.
-* 전투·액션 샷은 기본 `playback_speed_x` **`1.5×–2.5×`**(돌발·휘두르기·
-  타격은 최대 **`3.0×`**) + 코어 트림. `ShotStep.playback_speed_x` 기본값은
-  `2.0`이며, `1.5×` 미만은 명시적 의도 슬로 모션 비트
-  (`intentional_slowmo=True`) 없으면 `ValueError`.
+#0.5 ACTION_SPEED_NATURAL (자연 동작 배속 — 2026-12-25 개정)
+------------------------------------------------------------
+* AI 생성의 자연스러운 재생 속도는 **`1.0–1.35×`(기본 `1.25–1.30×`)**.
+  `1.35×` 초과는 비·옷자락·배경·주인공부터 좀비까지 함께 빨라지는
+  **전역 빨리감기(global fast-forward)** 경고다 — `intentional_fast_forward=True`
+  또는 `speed_ramp_effect=True` 로 명시한 비트만 허용.
+* **인접 컷 속도 연속성** — 연속 컷 배속 차이는 `≤ 0.25×`(램프/완화 또는
+  `intentional_speed_contrast=True` 제외). `1.5× → 2.43×` 같은 속도 절벽은
+  `ADJACENT_SPEED_JUMP` 경고.
+* 체감 속도는 균일 `setpts` 가 아니라 코어 트림·컷 타이밍·히트스톱/셰이크·
+  휩 전환·디제틱 사운드 트랜지언트로 만든다.
+* `1.0×` 미만은 명시적 의도 슬로 모션 비트(`intentional_slowmo=True`) 없으면
+  `ValueError`. `ShotStep.playback_speed_x` 기본값은 `1.25`.
 
 설계 원칙
 ----------
@@ -110,8 +116,9 @@ from dataclasses import dataclass, field
 
 __all__ = [
     "LOOP_SCHEMA", "HP_STATES", "ROLES", "DIRECTING_PRESETS", "PRESET_ALIASES",
-    "VALID_PRESETS", "ACTION_SPEED_FLOOR", "ACTION_SPEED_RECOMMENDED",
-    "ACTION_SPEED_PEAK", "GENERATION_MODES", "APPEARANCE_PROP_FLOW_MODES",
+    "VALID_PRESETS", "ACTION_SPEED_FLOOR", "ACTION_SPEED_DEFAULT",
+    "ACTION_SPEED_RECOMMENDED", "ACTION_SPEED_FAST_FORWARD_ABOVE",
+    "ACTION_SPEED_MAX_DELTA", "GENERATION_MODES", "APPEARANCE_PROP_FLOW_MODES",
     "ChokepointSpec", "WorldState", "ShotStep", "WorldLoop",
     "normalize_preset", "suggest_directing_preset", "run_world_loop_spec",
     "initial_state_from_spec",
@@ -120,10 +127,13 @@ __all__ = [
 LOOP_SCHEMA = "choreo-world-loop/1"
 HP_STATES = ("ok", "winded", "injured", "down")
 ROLES = ("protagonist", "ally", "enemy")
-# #0.5 ACTION_SPEED_FLOOR — AI 1.0× baseline reads like slow motion.
-ACTION_SPEED_FLOOR = 1.5
-ACTION_SPEED_RECOMMENDED = (1.5, 2.5)
-ACTION_SPEED_PEAK = 3.0
+# #0.5 ACTION_SPEED_NATURAL — natural generative playback is 1.0–1.35×
+# (default 1.25–1.30×); above 1.35× is global fast-forward, delta > 0.25× is a cliff.
+ACTION_SPEED_FLOOR = 1.0
+ACTION_SPEED_DEFAULT = 1.25
+ACTION_SPEED_RECOMMENDED = (1.0, 1.35)
+ACTION_SPEED_FAST_FORWARD_ABOVE = 1.35
+ACTION_SPEED_MAX_DELTA = 0.25
 # #0 WORLD_LOCK — generation mode & planned appearance/prop change flow.
 GENERATION_MODES = ("i2v_chained", "i2v", "t2v")
 APPEARANCE_PROP_FLOW_MODES = ("cumulative_damage", "intentional_transform")
@@ -593,10 +603,12 @@ class WorldState:
 class ShotStep:
     """한 샷의 정의. `preset` / `chokepoint` 를 샷마다 바꿀 수 있다.
 
-    #0 WORLD_LOCK / #0.5 ACTION_SPEED_FLOOR 메타데이터(기본값은 비파괴):
-    * `playback_speed_x` — 기본 `2.0`(권장 `1.5–2.5`, 돌발·타격 최대 `3.0`).
-      `1.5` 미만은 `intentional_slowmo=True` 일 때만 허용(AI 1.0×는 의도한
-      슬로 모션처럼 보인다).
+    #0 WORLD_LOCK / #0.5 ACTION_SPEED_NATURAL 메타데이터(기본값은 비파괴):
+    * `playback_speed_x` — 기본 `1.25`(자연 생성 배속 `1.0–1.35×`).
+      `1.0` 미만은 `intentional_slowmo=True` 일 때만 허용. `1.35×` 초과는
+      전역 빨리감기 경고 — `intentional_fast_forward=True` 또는
+      `speed_ramp_effect=True` 로 명시한 비트만. 인접 컷 배속 차이 `> 0.25×` 는
+      `ADJACENT_SPEED_JUMP` 경고(`intentional_speed_contrast=True` 제외).
     * `generation_mode` — 기본 `"i2v_chained"`(직전 샷 끝 프레임/월드 앵커
       체이닝). 다중 컷 액션 시퀀스의 단독 `"t2v"` 금지.
     * `appearance_prop_flow` — 선택. 설계된 외형·소품 변화를 생성 전에 묻고
@@ -610,9 +622,12 @@ class ShotStep:
     chokepoint: ChokepointSpec | None = None
     preset: str | None = None
     camera_convention: str | None = None
-    playback_speed_x: float = 2.0
+    playback_speed_x: float = ACTION_SPEED_DEFAULT
     generation_mode: str = "i2v_chained"
     intentional_slowmo: bool = False
+    intentional_fast_forward: bool = False
+    speed_ramp_effect: bool = False
+    intentional_speed_contrast: bool = False
     appearance_prop_flow: dict | None = None
 
     def __post_init__(self):
@@ -630,14 +645,18 @@ class ShotStep:
             raise ValueError("camera_convention must be 'physical', 'legacy' or None")
         if not isinstance(self.intentional_slowmo, bool):
             raise ValueError("intentional_slowmo must be a bool")
+        for flag in ("intentional_fast_forward", "speed_ramp_effect",
+                     "intentional_speed_contrast"):
+            if not isinstance(getattr(self, flag), bool):
+                raise ValueError(f"{flag} must be a bool")
         self.playback_speed_x = _num(
             self.playback_speed_x, "playback_speed_x", positive=True)
         if self.playback_speed_x < ACTION_SPEED_FLOOR and not self.intentional_slowmo:
             raise ValueError(
                 f"playback_speed_x={self.playback_speed_x:g} is below the "
-                f"{ACTION_SPEED_FLOOR:g}× action speed floor — the AI 1.0× baseline "
-                "reads like intentional slow motion; use 1.5–2.5× (peak 3.0×) "
-                "or set intentional_slowmo=True for a deliberate slow-motion beat")
+                f"{ACTION_SPEED_FLOOR:g}× action speed floor — natural generative "
+                "playback is 1.0–1.35× (default 1.25–1.30×); set "
+                "intentional_slowmo=True for a deliberate slow-motion beat")
         if not isinstance(self.generation_mode, str) or not self.generation_mode.strip():
             raise ValueError("generation_mode must be a non-empty string")
         mode = self.generation_mode.strip().lower()
@@ -687,9 +706,13 @@ class ShotStep:
             preset=data.get("preset"),
             camera_convention=data.get("camera_convention"),
             playback_speed_x=data.get("playback_speed_x",
-                                    data.get("speed_multiplier", 2.0)),
+                                    data.get("speed_multiplier",
+                                             ACTION_SPEED_DEFAULT)),
             generation_mode=data.get("generation_mode", "i2v_chained"),
             intentional_slowmo=slowmo,
+            intentional_fast_forward=bool(data.get("intentional_fast_forward", False)),
+            speed_ramp_effect=bool(data.get("speed_ramp_effect", False)),
+            intentional_speed_contrast=bool(data.get("intentional_speed_contrast", False)),
             appearance_prop_flow=data.get("appearance_prop_flow"),
         )
 
@@ -704,6 +727,9 @@ class ShotStep:
             "playback_speed_x": self.playback_speed_x,
             "generation_mode": self.generation_mode,
             "intentional_slowmo": self.intentional_slowmo,
+            "intentional_fast_forward": self.intentional_fast_forward,
+            "speed_ramp_effect": self.speed_ramp_effect,
+            "intentional_speed_contrast": self.intentional_speed_contrast,
             "appearance_prop_flow": copy.deepcopy(self.appearance_prop_flow),
         }
 
@@ -972,6 +998,42 @@ class WorldLoop:
             "defeated": [],
         }
         entered_this_shot = []
+
+        # #0.5 ACTION_SPEED_NATURAL — non-blocking speed warnings (2026-12-25)
+        if shot.playback_speed_x > ACTION_SPEED_FAST_FORWARD_ABOVE + 1e-9 \
+                and not (shot.intentional_fast_forward or shot.speed_ramp_effect):
+            add_violation(
+                "GLOBAL_FAST_FORWARD",
+                f"playback_speed_x={shot.playback_speed_x:g} exceeds "
+                f"{ACTION_SPEED_FAST_FORWARD_ABOVE:g}× — uniform setpts speeds up "
+                "rain, cloth, background and all characters together (global "
+                "fast-forward, not action speed). Keep natural generative playback "
+                "1.0–1.35× (default 1.25–1.30×) and get punch from core trimming, "
+                "tight cut timing, impact hitstop/shake, whip transitions and "
+                "diegetic audio transients — or mark intentional_fast_forward=True "
+                "/ speed_ramp_effect=True.",
+                {"playback_speed_x": shot.playback_speed_x,
+                 "recommended_max": ACTION_SPEED_FAST_FORWARD_ABOVE},
+                severity="warning")
+        if self._shots:
+            prev = self._shots[-1]
+            delta = abs(shot.playback_speed_x - prev.playback_speed_x)
+            if delta > ACTION_SPEED_MAX_DELTA + 1e-9 \
+                    and not any(x.speed_ramp_effect or x.intentional_speed_contrast
+                                for x in (shot, prev)):
+                add_violation(
+                    "ADJACENT_SPEED_JUMP",
+                    f"speed delta {delta:.2f}× from {prev.shot_id} "
+                    f"({prev.playback_speed_x:g}×) to {shot.shot_id} "
+                    f"({shot.playback_speed_x:g}×) exceeds the "
+                    f"{ACTION_SPEED_MAX_DELTA:g}× adjacent-cut continuity limit — "
+                    "ease/ramp it or mark intentional_speed_contrast=True.",
+                    {"prev_shot_id": prev.shot_id,
+                     "prev_speed_x": prev.playback_speed_x,
+                     "speed_x": shot.playback_speed_x,
+                     "delta_x": round(delta, 4),
+                     "max_delta_x": ACTION_SPEED_MAX_DELTA},
+                    severity="warning")
 
         for ev_idx, ev in enumerate(shot.events):
             etype = ev.get("type", ev.get("event"))
@@ -1523,10 +1585,11 @@ class WorldLoop:
     def to_clip_gate_cards(self):
         """샷별 연속성 카드 — prev_end_state == start_state 가 다음 샷의 계약.
 
-        #0 WORLD_LOCK / #0.5 ACTION_SPEED_FLOOR 메타데이터를 실은다(기본값
+        #0 WORLD_LOCK / #0.5 ACTION_SPEED_NATURAL 메타데이터를 실은다(기본값
         비파괴): `entity_lock`(잠근 월드 — 개체 목록·직전 샷 id·앵커 참조),
-        `generation_mode`(기본 `i2v_chained`), `playback_speed_x`(기본 `2.0`),
-        `intentional_slowmo`, 선택 `appearance_prop_flow`.
+        `generation_mode`(기본 `i2v_chained`), `playback_speed_x`(기본 `1.25`),
+        `intentional_slowmo`, `intentional_fast_forward`, `speed_ramp_effect`,
+        `intentional_speed_contrast`, 선택 `appearance_prop_flow`.
         `film-pipeline-mcp` `clip_gate_check` 의 `entity_lock_missing` /
         `action_speed_too_slow` 가 이 필드를 읽는다.
         """
@@ -1560,9 +1623,15 @@ class WorldLoop:
                 "generation_mode": (shot.generation_mode if shot is not None
                                     else "i2v_chained"),
                 "playback_speed_x": (shot.playback_speed_x if shot is not None
-                                     else 2.0),
+                                     else ACTION_SPEED_DEFAULT),
                 "intentional_slowmo": (shot.intentional_slowmo
                                        if shot is not None else False),
+                "intentional_fast_forward": (shot.intentional_fast_forward
+                                             if shot is not None else False),
+                "speed_ramp_effect": (shot.speed_ramp_effect
+                                      if shot is not None else False),
+                "intentional_speed_contrast": (shot.intentional_speed_contrast
+                                               if shot is not None else False),
                 "appearance_prop_flow": (copy.deepcopy(shot.appearance_prop_flow)
                                          if shot is not None else None),
                 "active_enemy_count": res["active_enemy_count"],
