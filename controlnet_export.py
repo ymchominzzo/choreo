@@ -47,6 +47,44 @@ track 관절 캡슐 폴백이 NumPy 없이 표준 라이브러리만으로 동�
   → 엔티티별 ID 마스크 `L`(0=배경). 앞 엔티티가 공유 Z-버퍼로 뒤 엔티티를 정확히 잘라낸다.
   기본 팔레트는 나열 순서대로 밝은 회색→어두운 회색(2명이면 255, 128).
 
+공개 함수 (3단계 — 멀티캐릭터 OpenPose 가림 · 무기/칼날 Z-버퍼 · 가림 칼날 레이어)
+- `export_openpose_scene_data(entities, *, lens_spec=None, camera=None,
+  camera_convention="physical", width=960, height=540, format="coco18",
+  occlusion_margin_m=0.12, mask_occluded=True)`
+  → 멀티캐릭터 장면의 OpenPose 키포인트 JSON dict(순수 stdlib). 공유 Z-버퍼
+  (`rasterize_scene`)로 캐릭터별 키포인트를 가린다: 키포인트 화소의 Z-버퍼 최근접
+  엔티티가 **다른 엔티티**이고 그 깊이가 `keypoint_depth - occlusion_margin_m` 보다
+  가까우면 그 키포인트는 `occluded: true`. `mask_occluded=True`(기본)면 `keypoints`
+  배열에서 가린 키포인트를 `None` 으로 바꿔 림/관절을 아예 그리지 않는다(앞사람
+  몸통을 뚫고 그려지는 유령 팔다리 방지). `False` 면 엑스레이 디버그(전 좌표 유지,
+  `occluded` 플래그만 기록). `keypoints_raw`·`depths_m`·`occluded` 는 항상 원본을 남긴다.
+- `render_openpose_scene_png(entities, out_path, *, lens_spec=None, camera=None,
+  camera_convention="physical", width=960, height=540, format="coco18",
+  occlusion_margin_m=0.12, mask_occluded=True, limb_width=None, joint_radius=None,
+  alpha=0.6, supersample=2, blade_out_path=None)`
+  → 멀티캐릭터 OpenPose RGB PNG(검정 배경). 앞 엔티티가 가린 키포인트는 그리지 않고,
+  `mask_occluded=True` 면 공유 Z-버퍼의 `entity_id` 로 엔티티별 레이어를 픽셀 단위로
+  잘라 다른 엔티티가 앞을 막은 픽셀에는 뒤 엔티티의 잉크가 침범하지 못한다.
+  `blade_out_path` 를 주면 같은 장면의 가림 칼날 레이어를 함께 저장한다.
+- `render_blade_layer_occluded_png(track, frame_index, out_path, *, entities=None,
+  lens_spec=None, camera=None, camera_convention="physical", width=960, height=540,
+  color=(255,255,255))`
+  → 무기/칼날을 공유 Z-버퍼에 넣고 **앞 엔티티(예: 앞사람 몸통)가 가린 픽셀은 지운**
+  별도 블레이드 레이어 RGB PNG(검정 배경 + `color`). `entities=[…]` 가 없으면
+  `track` 의 `links`(`blade_tip`)으로 지금 프레임의 블레이드 캡슐을 만든다.
+
+무기/칼날의 공유 Z-버퍼 통합(3단계)
+- 엔티티 dict 의 선택 필드 `"blade": {"start": [x,y,z], "end": [x,y,z], "radius_m": 0.02}`
+  (엔티티 로컬 GNM 월드 좌표 m — `offset` 은 래스터화할 때 더한다). `blade` 가 없어도
+  `entities=[…]` 의 엔티티 트랙에 `links.<name>.point.kind == "blade_tip"` 이 있으면
+  그 링크의 손 관절→칼끝 점으로 자동 생성한다(`blade_radius_m` 로 굵기 조정 가능).
+  단일 `track=`(1·2단계 기존 인터페이스)은 기존 출력을 그대로 보존하려고 블레이드를
+  자동으로 넣지 않는다 — 블레이드는 `entities=[…]` 장면에서만 공유 Z-버퍼에 들어간다.
+- 블레이드는 원기둥 캡슐(구 분할)로 몸·다른 엔티티와 **같은 Z-버퍼**에 래스터화된다:
+  `depth_m`·`normal_rgb`·`entity_id`(소유 엔티티 id)에 반영되고, 별도 `blade_mask`
+  (가시 블레이드 픽셀 불리언 맵) · `blade_pixels` · `blade_entity_ids` 가 함께 돌아온다.
+  그래서 앞사람 몸통 뒤로 지나가는 칼날은 몸통이 깊이에서 이기는 픽셀에서 정확히 잘린다.
+
 좌표 규약
 - 이 모듈의 모든 공개 함수 기본값은 `camera_convention="physical"` (물리 핀홀 카메라).
   카메라를 마주 본 인물의 왼손이 화면 오른쪽(`screen_x > IMAGE_PX[0]/2`)에 온다.
@@ -84,10 +122,16 @@ __all__ = [
     "SCENE_SCHEMA", "DEPTH_BIT_DEPTHS", "DEFAULT_NORMAL_BACKGROUND",
     "MESH_REQUIRES_NUMPY_MESSAGE", "rasterize_scene",
     "render_depth_png", "render_normal_png", "render_id_mask_png",
+    "OPENPOSE_SCENE_SCHEMA", "DEFAULT_OCCLUSION_MARGIN_M", "BLADE_RADIUS_M",
+    "export_openpose_scene_data", "render_openpose_scene_png",
+    "render_blade_layer_occluded_png",
 ]
 
 SCHEMA = "choreo-controlnet-openpose/1"
 SCENE_SCHEMA = "choreo-controlnet-scene/1"
+OPENPOSE_SCENE_SCHEMA = "choreo-controlnet-openpose-scene/1"
+DEFAULT_OCCLUSION_MARGIN_M = 0.12       # 키포인트 가림 판정 여유(m) — 앞 엔티티 깊이 + 이 여유보다 가까워야 가림
+BLADE_RADIUS_M = 0.02                   # 무기/칼날 캡슐 반지름 기본값(m, 가정값)
 DEPTH_BIT_DEPTHS = (8, 16)
 DEFAULT_NORMAL_BACKGROUND = (0, 0, 0)   # ControlNet Normal 관례: 배경 검정
 POINT_RADIUS_M = 0.02                   # 삼각형 없는 정점만 있을 때 점 구체 반경(m, 가정값)
@@ -658,8 +702,56 @@ def _check_offset(offset, idx):
     return tuple(vals)
 
 
+def _check_point3(value, what):
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{what} must be [x, y, z] (m), got {value!r}")
+    vals = []
+    for v in value:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(f"{what} must be 3 finite numbers, got {value!r}")
+        vals.append(float(v))
+    return tuple(vals)
+
+
+def _check_blade_radius(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{what} must be a positive finite number, got {value!r}")
+    return float(value)
+
+
+def _blade_from_track_links(track, names, world, k, radius_m):
+    """track.links 의 `blade_tip` 링크 → 손 관절→칼끝 점 블레이드 캡슐(엔티티 로컬 GNM 월드)."""
+    links = track.get("links")
+    if not isinstance(links, dict):
+        return None
+    idx = {n: i for i, n in enumerate(names)}
+    for _link, entry in links.items():
+        if not isinstance(entry, dict):
+            continue
+        spec = entry.get("point")
+        pts = entry.get("points")
+        if not isinstance(spec, dict) or spec.get("kind") != "blade_tip":
+            continue
+        hand = spec.get("hand")
+        if hand not in idx or not isinstance(pts, list) or k >= len(pts):
+            continue
+        hand_p = world[k][idx[hand]]
+        tip_p = pts[k]
+        start = _check_point3(hand_p, f"track.links[{_link!r}] hand joint")
+        end = _check_point3(tip_p, f"track.links[{_link!r}].points[{k}]")
+        return {"start": start, "end": end, "radius_m": radius_m}
+    return None
+
+
 def _normalize_scene_entities(track, frame_index, silhouette, triangles, entities):
-    """단일 캐릭터 인자(track/silhouette/triangles) 또는 entities=[…] → 정규 엔티티 목록."""
+    """단일 캐릭터 인자(track/silhouette/triangles) 또는 entities=[…] → 정규 엔티티 목록.
+
+    엔티티 dict: `{name, offset:[x,y,z], vertices, triangles, track, frame_index,
+    blade:{start,end,radius_m}, blade_radius_m}`. `blade` 가 없어도 `entities=[…]` 의
+    엔티티 트랙에 `blade_tip` 링크가 있으면 그 링크로 블레이드를 만든다.
+    단일 `track=` 인터페이스는 블레이드를 자동으로 만들지 않는다(기존 출력 보존).
+    """
     if entities is not None:
         if not isinstance(entities, (list, tuple)) or not entities:
             raise ValueError("entities must be a non-empty list of entity dicts")
@@ -679,12 +771,33 @@ def _normalize_scene_entities(track, frame_index, silhouette, triangles, entitie
                     f"entity {name!r} needs 'vertices' (mesh/points) or 'track' (capsule fallback)")
             if tris is not None and verts is None:
                 raise ValueError(f"entity {name!r}: 'triangles' given without 'vertices'")
+            track_info = None
             if trk is not None:
-                _names, _parents, _world, _fps, total = pose_sheet._track_parts(trk)
+                names, _parents, world, _fps, total = pose_sheet._track_parts(trk)
                 if not 0 <= k < total:
                     raise IndexError(f"entity {name!r}: frame {k} out of range 0..{total - 1}")
+                track_info = (names, world, k)
+            radius_default = _check_blade_radius(
+                e.get("blade_radius_m", BLADE_RADIUS_M), f"entities[{i}].blade_radius_m")
+            explicit = e.get("blade")
+            if explicit is not None:
+                if not isinstance(explicit, dict):
+                    raise ValueError(
+                        f"entities[{i}].blade must be a dict with start/end/radius_m, got {explicit!r}")
+                blade = {
+                    "start": _check_point3(explicit.get("start"), f"entities[{i}].blade.start"),
+                    "end": _check_point3(explicit.get("end"), f"entities[{i}].blade.end"),
+                    "radius_m": _check_blade_radius(
+                        explicit.get("radius_m", radius_default), f"entities[{i}].blade.radius_m"),
+                }
+            elif track_info is not None:
+                blade = _blade_from_track_links(trk, track_info[0], track_info[1], k,
+                                                radius_default)
+            else:
+                blade = None
             out.append({"name": name, "offset": offset, "vertices": verts,
-                        "triangles": tris, "track": trk, "frame_index": k})
+                        "triangles": tris, "track": trk, "frame_index": k,
+                        "blade": blade})
         return out
     if track is None:
         raise ValueError("rasterize_scene needs a track (single character) or entities=…")
@@ -693,7 +806,8 @@ def _normalize_scene_entities(track, frame_index, silhouette, triangles, entitie
     if not 0 <= k < total:
         raise IndexError(f"frame {k} out of range 0..{total - 1}")
     return [{"name": "gnm", "offset": (0.0, 0.0, 0.0), "vertices": silhouette,
-             "triangles": triangles, "track": track, "frame_index": k}]
+             "triangles": triangles, "track": track, "frame_index": k,
+             "blade": None}]
 
 
 def _entity_vertices_for_frame(entity):
@@ -741,6 +855,14 @@ def _scene_points_choreo(specs, conv):
             xs.append(x)
             ys.append(y)
             zs.append(z)
+        blade = e.get("blade")
+        if blade is not None:
+            for p in (blade["start"], blade["end"]):
+                x, y, z = pose_sheet.to_choreo_point(
+                    (p[0] + off[0], p[1] + off[1], p[2] + off[2]), conv)
+                xs.append(x)
+                ys.append(y)
+                zs.append(z)
     return xs, ys, zs
 
 
@@ -1017,6 +1139,35 @@ def _capsule_spheres_py(joints_by_name, offset, conv, cam_pos):
     return spheres
 
 
+def _blade_capsule_spheres_py(blade, offset, conv, cam_pos):
+    """블레이드 캡슐(시작→끝 원기둥+양끝 반구) → [(center_cam, radius_m), …].
+
+    몸 캡슐(`_capsule_spheres_py`)과 같은 방식으로 반지름의 절반 간격의 구를 놓는다.
+    좌표는 엔티티 로컬 GNM 월드 + offset → 엔진 카메라 공간(+z 멀어짐).
+    """
+    sx = _conv_x_sign(conv)
+    cpx, cpy, cpz = cam_pos
+
+    def cam_of(p):
+        gx = float(p[0]) + offset[0]
+        gy = float(p[1]) + offset[1]
+        gz = float(p[2]) + offset[2]
+        return (sx * gx - cpx, gy - cpy, -gz - cpz)
+
+    a = cam_of(blade["start"])
+    b = cam_of(blade["end"])
+    radius = float(blade["radius_m"])
+    dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    spacing = max(radius * 0.5, 1e-4)
+    steps = max(2, min(40000, int(math.ceil(length / spacing)) + 1))
+    spheres = []
+    for i in range(steps):
+        u = i / float(steps - 1)
+        spheres.append(((a[0] + dx * u, a[1] + dy * u, a[2] + dz * u), radius))
+    return spheres
+
+
 # ------------------------------------------------------------- scene raster
 def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None, camera=None,
                     camera_convention=DEFAULT_CAMERA_CONVENTION, width=960, height=540,
@@ -1041,6 +1192,9 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
        "depth_m": (H,W) float (m, 배경=inf) | 중첩 list,
        "normal_rgb": (H,W,3) uint8 | 중첩 list,
        "entity_id": (H,W) int (0=배경) | 중첩 list,
+       "entity_has_blade": [bool, …], "blade_pixels": int,
+       "blade_entity_ids": [int, …],
+       "blade_mask": (H,W) bool (가시 블레이드 픽셀만 True) | 중첩 list,
        "backend": "numpy"|"stdlib"}
 
     NumPy 가 있으면 ndarray, 없으면 중첩 Python list 를 돌려준다. 메시 삼각형 래스터화는
@@ -1071,8 +1225,9 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
         if bg != (0, 0, 0):
             normal[:, :] = bg
         ids = np.zeros((H, W), dtype=np.int32)
+        blade_mask = np.zeros((H, W), dtype=bool)
 
-        def merge_frag(frag, eid):
+        def merge_frag(frag, eid, is_blade=False):
             if not frag:
                 return
             n_f = len(frag)
@@ -1088,6 +1243,16 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
                 depth[r_, c_] = zs[better]
                 normal[r_, c_] = rgbs[better]
                 ids[r_, c_] = eid
+                blade_mask[r_, c_] = is_blade
+
+        def merge_blade(e, eid):
+            blade = e.get("blade")
+            if blade is None:
+                return
+            bfrag = {}
+            for center, radius in _blade_capsule_spheres_py(blade, e["offset"], conv, cam_pos):
+                _sphere_fragments_py(center, radius, f_px, W, H, bfrag)
+            merge_frag(bfrag, eid, True)
 
         for eid, e in enumerate(specs, start=1):
             verts = _entity_vertices_for_frame(e)
@@ -1102,6 +1267,7 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
                         depth[cover] = zbuf_l[cover]
                         normal[cover] = rgb_l[tri_l[cover]]
                         ids[cover] = eid
+                        blade_mask[cover] = False
                 else:
                     frag = {}
                     for p in P:      # 삼각형 없는 정점만 → 작은 점 구체 프록시
@@ -1115,6 +1281,7 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
                 for center, radius in _capsule_spheres_py(jn, e["offset"], conv, cam_pos):
                     _sphere_fragments_py(center, radius, f_px, W, H, frag)
                 merge_frag(frag, eid)
+            merge_blade(e, eid)
         fg_mask = np.isfinite(depth)
         fg = int(fg_mask.sum())
         if fg:
@@ -1122,12 +1289,19 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
             dmax = float(depth[fg_mask].max())
         else:
             dmin = dmax = None
+        blade_pixels = int(blade_mask.sum())
+        if blade_pixels:
+            blade_ids = sorted({int(v) for v in np.unique(ids[blade_mask])})
+        else:
+            blade_ids = []
         depth_out, normal_out, ids_out = depth, normal, ids
+        blade_out = blade_mask
         backend = "numpy"
     else:
         depth_flat = [math.inf] * (W * H)
         normal_flat = bytearray(bytes(bg) * (W * H)) if bg != (0, 0, 0) else bytearray(W * H * 3)
         ids_flat = [0] * (W * H)
+        blade_flat = bytearray(W * H)
         for eid, e in enumerate(specs, start=1):
             names, joints, _total = _entity_joints(e)
             jn = {n: joints[i] for i, n in enumerate(names)}
@@ -1139,6 +1313,19 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
                     depth_flat[p] = z
                     normal_flat[p * 3:p * 3 + 3] = bytes(rgb)
                     ids_flat[p] = eid
+                    blade_flat[p] = 0
+            blade = e.get("blade")
+            if blade is not None:
+                bfrag = {}
+                for center, radius in _blade_capsule_spheres_py(blade, e["offset"], conv,
+                                                                cam_pos):
+                    _sphere_fragments_py(center, radius, f_px, W, H, bfrag)
+                for p, (z, rgb) in bfrag.items():
+                    if z < depth_flat[p]:
+                        depth_flat[p] = z
+                        normal_flat[p * 3:p * 3 + 3] = bytes(rgb)
+                        ids_flat[p] = eid
+                        blade_flat[p] = 1
         fg_idx = [i for i, z in enumerate(depth_flat) if math.isfinite(z)]
         fg = len(fg_idx)
         if fg:
@@ -1151,6 +1338,9 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
         ids_out = [ids_flat[r * W:(r + 1) * W] for r in range(H)]
         normal_out = [[list(normal_flat[(r * W + c) * 3:(r * W + c) * 3 + 3])
                        for c in range(W)] for r in range(H)]
+        blade_pixels = sum(blade_flat)
+        blade_ids = sorted({ids_flat[i] for i in range(W * H) if blade_flat[i]})
+        blade_out = [[bool(blade_flat[r * W + c]) for c in range(W)] for r in range(H)]
         backend = "stdlib"
 
     if dmin is not None:
@@ -1180,6 +1370,10 @@ def rasterize_scene(track=None, frame_index=0, *, entities=None, lens_spec=None,
         "depth_m": depth_out,
         "normal_rgb": normal_out,
         "entity_id": ids_out,
+        "entity_has_blade": [e.get("blade") is not None for e in specs],
+        "blade_mask": blade_out,
+        "blade_pixels": blade_pixels,
+        "blade_entity_ids": blade_ids,
         "backend": backend,
     }
 
@@ -1325,3 +1519,346 @@ def render_id_mask_png(track, frame_index, out_path, *, lens_spec=None, camera=N
     _ensure_parent(out_path)
     img.save(out_path)
     return str(out_path)
+
+
+# ================================================================== Stage 3
+# 멀티캐릭터 OpenPose 가림(공유 Z-버퍼) · 가림 칼날 레이어
+
+def _raster_value(buf, y, x):
+    """rasterize_scene 버퍼(ndarray 또는 중첩 list)에서 픽셀 값 하나를 읽는다."""
+    return buf[y][x]
+
+
+def _openpose_scene_build(entities, *, lens_spec=None, camera=None,
+                          camera_convention=DEFAULT_CAMERA_CONVENTION,
+                          width=960, height=540, format="coco18",
+                          occlusion_margin_m=DEFAULT_OCCLUSION_MARGIN_M,
+                          mask_occluded=True):
+    """(data dict, raster dict) — `export_openpose_scene_data` 와 `render_openpose_scene_png` 공통 코어."""
+    fmt = normalize_format(format)
+    conv = _check_convention(camera_convention)
+    if not isinstance(entities, (list, tuple)) or not entities:
+        raise ValueError("entities must be a non-empty list of entity dicts")
+    if isinstance(occlusion_margin_m, bool) or not isinstance(occlusion_margin_m, (int, float)) \
+            or not math.isfinite(occlusion_margin_m) or occlusion_margin_m < 0:
+        raise ValueError(f"occlusion_margin_m must be >= 0, got {occlusion_margin_m!r}")
+    margin = float(occlusion_margin_m)
+    W, H = int(width), int(height)
+    if W <= 0 or H <= 0:
+        raise ValueError(f"width/height must be positive, got {width!r}x{height!r}")
+    specs = _normalize_scene_entities(None, 0, None, None, entities)
+    for i, e in enumerate(specs):
+        if e["track"] is None:
+            raise ValueError(
+                f"entity {e['name']!r} needs a 'track' (gnm-pose-track/1) for OpenPose keypoints")
+    raster = rasterize_scene(None, 0, entities=entities, lens_spec=lens_spec, camera=camera,
+                             camera_convention=conv, width=W, height=H)
+    lens = raster["lens"]
+    cam = {"pos": tuple(raster["camera"]["pos"]), "focus_m": raster["camera"]["focus_m"]}
+    table = _TABLES[fmt]
+    spec = table["spec"]
+
+    # keypoint_sources 는 첫 엔티티 트랙 기준(단일 export 와 같은 형식)
+    first_names = set(pose_sheet._track_parts(specs[0]["track"])[0])
+    sources = []
+    for kp_name, kind, src in spec:
+        entry = {"keypoint": kp_name, "kind": kind or "missing", "joints": list(src)}
+        if kind is not None:
+            missing = [s for s in src if s not in first_names]
+            if missing:
+                entry["kind"] = "missing"
+                entry["missing_joints"] = missing
+        sources.append(entry)
+
+    entity_entries = []
+    warnings = []
+    total_kp = 0
+    total_occ = 0
+    by_entity = []
+    for i, e in enumerate(specs):
+        eid = i + 1
+        trk = e["track"]
+        names, _parents, world, _fps, total = pose_sheet._track_parts(trk)
+        idx = {n: j for j, n in enumerate(names)}
+        k = e["frame_index"]
+        joints = world[k]
+        ox, oy, oz = e["offset"]
+        kps_raw = []
+        kps = []
+        depths = []
+        occluded_flags = []
+        occ_count = 0
+        behind = 0
+        kp_total = 0
+        for _name, kind, src in spec:
+            jidx = ([idx[s] for s in src]
+                    if kind is not None and all(s in idx for s in src) else None)
+            if jidx is None:
+                kps_raw.append(None)
+                kps.append(None)
+                depths.append(None)
+                occluded_flags.append(False)
+                continue
+            wx = sum(joints[j][0] for j in jidx) / len(jidx) + ox
+            wy = sum(joints[j][1] for j in jidx) / len(jidx) + oy
+            wz = sum(joints[j][2] for j in jidx) / len(jidx) + oz
+            proj = engine.project(pose_sheet.to_choreo_point((wx, wy, wz), conv), lens, cam)
+            scr = proj["screen"]
+            kd = proj["depth_m"]
+            if scr is None:
+                kps_raw.append(None)
+                kps.append(None)
+                depths.append(None)
+                occluded_flags.append(False)
+                behind += 1
+                continue
+            kp_total += 1
+            occ = False
+            if 0.0 <= scr[0] < engine.IMAGE_PX[0] and 0.0 <= scr[1] < engine.IMAGE_PX[1]:
+                ix = min(W - 1, max(0, int(scr[0] * W / float(engine.IMAGE_PX[0]))))
+                iy = min(H - 1, max(0, int(scr[1] * H / float(engine.IMAGE_PX[1]))))
+                z_buf = float(_raster_value(raster["depth_m"], iy, ix))
+                id_buf = int(_raster_value(raster["entity_id"], iy, ix))
+                if id_buf != 0 and id_buf != eid and math.isfinite(z_buf) \
+                        and z_buf < float(kd) - margin:
+                    occ = True
+            raw = [float(scr[0]), float(scr[1])]
+            kps_raw.append(raw)
+            kps.append(None if (occ and mask_occluded) else list(raw))
+            depths.append(float(kd))
+            occluded_flags.append(occ)
+            if occ:
+                occ_count += 1
+        total_kp += kp_total
+        total_occ += occ_count
+        if behind:
+            warnings.append(f"entity {e['name']!r}: {behind} keypoint(s) behind camera")
+        entity_entries.append({
+            "id": eid,
+            "name": e["name"],
+            "frame_index": k,
+            "keypoints": kps,
+            "keypoints_raw": kps_raw,
+            "depths_m": depths,
+            "occluded": occluded_flags,
+            "occluded_count": occ_count,
+            "has_blade": e.get("blade") is not None,
+        })
+        by_entity.append({"id": eid, "name": e["name"],
+                          "keypoints_total": kp_total, "occluded": occ_count})
+
+    data = {
+        "schema": OPENPOSE_SCENE_SCHEMA,
+        "format": fmt,
+        "camera_convention": conv,
+        "coordinate_space": "image_px",
+        "image_px": list(engine.IMAGE_PX),
+        "raster_px": [W, H],
+        "occlusion_margin_m": margin,
+        "mask_occluded": bool(mask_occluded),
+        "occlusion_test": "shared_z_buffer",
+        "lens": {**lens, "sensor_mm": list(engine.SENSOR_MM),
+                 "image_px": list(engine.IMAGE_PX)},
+        "camera": {"pos": list(raster["camera"]["pos"]),
+                   "focus_m": raster["camera"]["focus_m"]},
+        "entity_names": [e["name"] for e in specs],
+        "entity_ids": list(range(1, len(specs) + 1)),
+        "entity_frames": [e["frame_index"] for e in specs],
+        "keypoint_names": [s[0] for s in spec],
+        "keypoint_colors": [list(c) for c in table["keypoint_colors"]],
+        "keypoint_sources": sources,
+        "limbs": [list(p) for p in table["limbs"]],
+        "limb_colors": [list(c) for c in table["limb_colors"]],
+        "entities": entity_entries,
+        "occlusion": {
+            "test": "shared_z_buffer",
+            "margin_m": margin,
+            "mask_occluded": bool(mask_occluded),
+            "keypoints_total": total_kp,
+            "keypoints_occluded": total_occ,
+            "by_entity": by_entity,
+        },
+        "blade": {
+            "pixels": int(raster.get("blade_pixels", 0)),
+            "entity_ids": list(raster.get("blade_entity_ids", [])),
+            "entity_has_blade": list(raster.get("entity_has_blade", [])),
+        },
+        "warnings": warnings,
+    }
+    return data, raster
+
+
+def export_openpose_scene_data(entities, *, lens_spec=None, camera=None,
+                               camera_convention=DEFAULT_CAMERA_CONVENTION,
+                               width=960, height=540, format="coco18",
+                               occlusion_margin_m=DEFAULT_OCCLUSION_MARGIN_M,
+                               mask_occluded=True):
+    """멀티캐릭터 장면의 OpenPose 키포인트 JSON dict (순수 stdlib, JSON 직렬화 가능).
+
+    `entities=[{"name", "track", "offset": [x,y,z](m), "frame_index", "blade", …}, …]`
+    각 엔티티의 키포인트를 `rasterize_scene` 공유 Z-버퍼로 가린다. 키포인트 화소의
+    최근접 엔티티가 **다른 엔티티**(`entity_id != own_id`)이고 그 깊이가
+    `keypoint_depth - occlusion_margin_m` 보다 가까우면 `occluded: true`.
+    `mask_occluded=True`(기본)면 `keypoints` 배열의 그 슬롯이 `None` 이 되어
+    렌더링에서 림·관절을 아예 그리지 않는다. `False` 면 `keypoints == keypoints_raw`
+    (엑스레이 디버그)이고 `occluded` 플래그만 남는다.
+
+    반환::
+
+      {"schema": "choreo-controlnet-openpose-scene/1", "format", "camera_convention",
+       "coordinate_space": "image_px", "image_px": [1920, 1080], "raster_px": [W, H],
+       "occlusion_margin_m", "mask_occluded", "occlusion_test": "shared_z_buffer",
+       "lens", "camera", "entity_names", "entity_ids", "entity_frames",
+       "keypoint_names", "keypoint_colors", "keypoint_sources", "limbs", "limb_colors",
+       "entities": [{"id", "name", "frame_index", "keypoints", "keypoints_raw",
+                     "depths_m", "occluded": [bool…], "occluded_count", "has_blade"}],
+       "occlusion": {"test", "margin_m", "mask_occluded", "keypoints_total",
+                     "keypoints_occluded", "by_entity": [{id, name, keypoints_total, occluded}]},
+       "blade": {"pixels", "entity_ids", "entity_has_blade"},
+       "warnings": [...]}
+    """
+    data, _raster = _openpose_scene_build(
+        entities, lens_spec=lens_spec, camera=camera, camera_convention=camera_convention,
+        width=width, height=height, format=format, occlusion_margin_m=occlusion_margin_m,
+        mask_occluded=mask_occluded)
+    return data
+
+
+def _visible_mask_image(ids, eid, width, height):
+    """공유 Z-버퍼 entity_id → 이 엔티티 레이어가 보일 픽셀 마스크 "L"(255 보임 / 0 가림).
+
+    그 픽셀의 최근접 엔티티가 자기 자신(eid) 또는 배경(0)이면 보이고, 다른 엔티티가
+    앞을 막았으면 0 이다.
+    """
+    Image, _ImageDraw = _require_pil()
+    if isinstance(ids, list):
+        raw = bytes(255 if (int(v) == eid or int(v) == 0) else 0
+                    for row in ids for v in row)
+        return Image.frombytes("L", (width, height), raw)
+    np = _try_import_numpy()
+    arr = np.asarray(ids)
+    visible = (arr == eid) | (arr == 0)
+    return Image.fromarray((visible.astype(np.uint8) * 255))
+
+
+def _write_blade_layer_from_raster(raster, out_path, color=(255, 255, 255)):
+    """raster["blade_mask"] → RGB PNG (검정 배경 + 가시 블레이드 픽셀만 color)."""
+    Image, _ImageDraw = _require_pil()
+    col = _check_rgb(color, "color")
+    mask = raster["blade_mask"]
+    W, H = raster["width"], raster["height"]
+    if isinstance(mask, list):
+        raw = bytes(c for row in mask for v in row
+                    for c in (col if v else (0, 0, 0)))
+        img = Image.frombytes("RGB", (W, H), raw)
+    else:
+        np = _try_import_numpy()
+        arr = np.zeros((H, W, 3), dtype=np.uint8)
+        arr[mask] = col
+        img = Image.fromarray(arr)
+    _ensure_parent(out_path)
+    img.save(out_path)
+    return str(out_path)
+
+
+def render_openpose_scene_png(entities, out_path, *, lens_spec=None, camera=None,
+                              camera_convention=DEFAULT_CAMERA_CONVENTION,
+                              width=960, height=540, format="coco18",
+                              occlusion_margin_m=DEFAULT_OCCLUSION_MARGIN_M,
+                              mask_occluded=True, limb_width=None, joint_radius=None,
+                              alpha=DEFAULT_LIMB_ALPHA, supersample=2,
+                              blade_out_path=None):
+    """멀티캐릭터 OpenPose RGB PNG (검정 배경). 반환: out_path.
+
+    `export_openpose_scene_data` 의 가림 처리된 키포인트로 엔티티별 레이어를 그리고,
+    `mask_occluded=True` 면 공유 Z-버퍼 `entity_id` 로 픽셀 단위 가림도 적용한다
+    (다른 엔티티가 앞을 막은 픽셀에는 이 엔티티의 림·관절 잉크가 침범하지 않는다).
+    `camera=None` 이면 장면 자동 카메라(`rasterize_scene`)를 쓴다.
+    `blade_out_path` 를 주면 같은 장면·카메라의 가림 칼날 레이어도 저장한다.
+    """
+    Image, ImageDraw = _require_pil()
+    from PIL import ImageChops
+    fmt = normalize_format(format)
+    conv = _check_convention(camera_convention)
+    data, raster = _openpose_scene_build(
+        entities, lens_spec=lens_spec, camera=camera, camera_convention=conv,
+        width=width, height=height, format=fmt, occlusion_margin_m=occlusion_margin_m,
+        mask_occluded=mask_occluded)
+    limbs = data["limbs"]
+    limb_colors = data["limb_colors"]
+    kp_colors = data["keypoint_colors"]
+    ss = max(1, int(supersample))
+    fw, fh = int(width), int(height)
+    W, H = fw * ss, fh * ss
+    sx, sy = W / float(engine.IMAGE_PX[0]), H / float(engine.IMAGE_PX[1])
+    thick = limb_width if limb_width is not None else max(2.0, 8.0 * fw / 512.0)
+    tw = max(1.0, round(float(thick) * ss))
+    a = max(0, min(255, round(255 * float(alpha))))
+    jr = (joint_radius if joint_radius is not None else max(2.0, 4.0 * fw / 512.0)) * ss
+    r_ = tw / 2.0
+
+    base = Image.new("RGBA", (fw, fh), (0, 0, 0, 255))
+    ids = raster["entity_id"]
+    for ent in data["entities"]:
+        eid = ent["id"]
+        kps = ent["keypoints"]
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        for i, (a_idx, b_idx) in enumerate(limbs):
+            pa, pb = kps[a_idx], kps[b_idx]
+            if pa is None or pb is None:
+                continue
+            col = limb_colors[i % len(limb_colors)]
+            rgba = (col[0], col[1], col[2], a)
+            p1 = (pa[0] * sx, pa[1] * sy)
+            p2 = (pb[0] * sx, pb[1] * sy)
+            try:
+                ld.line([p1, p2], fill=rgba, width=int(round(tw)), joint="curve")
+            except TypeError:
+                ld.line([p1, p2], fill=rgba, width=int(round(tw)))
+            for x, y in (p1, p2):
+                ld.ellipse([x - r_, y - r_, x + r_, y + r_], fill=rgba)
+        for j, p in enumerate(kps):
+            if p is None:
+                continue
+            col = kp_colors[j % len(kp_colors)]
+            x, y = p[0] * sx, p[1] * sy
+            ld.ellipse([x - jr, y - jr, x + jr, y + jr],
+                       fill=(col[0], col[1], col[2], 255))
+        if ss > 1:
+            layer = layer.resize((fw, fh), Image.LANCZOS)
+        if mask_occluded:
+            vis = _visible_mask_image(ids, eid, fw, fh)
+            layer.putalpha(ImageChops.multiply(layer.getchannel("A"), vis))
+        base.alpha_composite(layer)
+    img = base.convert("RGB")
+    _ensure_parent(out_path)
+    img.save(out_path)
+    if blade_out_path is not None:
+        _write_blade_layer_from_raster(raster, blade_out_path)
+    return str(out_path)
+
+
+def render_blade_layer_occluded_png(track, frame_index, out_path, *, entities=None,
+                                    lens_spec=None, camera=None,
+                                    camera_convention=DEFAULT_CAMERA_CONVENTION,
+                                    width=960, height=540, color=(255, 255, 255)):
+    """가림 처리된 무기/칼날 레이어 RGB PNG (검정 배경 + 가시 블레이드 `color`).
+
+    블레이드 캡슐을 장면의 공유 Z-buffer 에 래스터화하므로 앞 엔티티(예: 앞사람
+    몸통)가 깊이에서 이긴 픽셀은 블레이드가 지워진다 — 몸통이 칼날을 고운 빈자리로
+    잘라낸다. `entities=[…]` 가 없으면 `track` 의 `blade_tip` 링크로 지금
+    `frame_index` 의 블레이드 캡슐을 만든다. `camera=None` 이면 자동 카메라.
+    """
+    Image, _ImageDraw = _require_pil()
+    conv = _check_convention(camera_convention)
+    _check_rgb(color, "color")
+    if entities is None:
+        if track is None:
+            raise ValueError("render_blade_layer_occluded_png needs track or entities")
+        ents = [{"name": "gnm", "track": track, "frame_index": int(frame_index)}]
+    else:
+        ents = entities
+    raster = rasterize_scene(None, 0, entities=ents, lens_spec=lens_spec, camera=camera,
+                             camera_convention=conv, width=width, height=height)
+    return _write_blade_layer_from_raster(raster, out_path, color=color)

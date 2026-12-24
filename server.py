@@ -7,6 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from engine import parse, evaluate, build_frames, build_previz, check as engine_check
 import vector_layers as _vector_layers
 import action_blocking as _action_blocking
+import previz_bundle as _previz_bundle
 
 mcp = MCPServer("choreo")
 state = {"dsl": None, "result": None, "snapshots": {}}
@@ -218,6 +219,37 @@ def action_blocking_compile(declaration: str = "") -> str:
                           ensure_ascii=False)
     except Exception as ex:
         return json.dumps({"passed": False, "error": str(ex)}, ensure_ascii=False)
+
+# --- stateless 3D previz bundle (stage 3: multi-OpenPose / blade Z / BVH), 2026-12-24 ---
+
+@mcp.tool()
+def choreo_previz_bundle(spec: str = "", out_dir: str = "", passes: str = "",
+                         camera_convention: str = "physical", width: int = 0,
+                         height: int = 0, format: str = "coco18",
+                         occlusion_margin_m: float = 0.12) -> str:
+    """Stateless 3D previz bundle (does not read or change committed state).
+    spec: JSON scene {"entities": [{"name", "track" (gnm-pose-track/1 object) or
+    "track_path", "offset": [x,y,z], "blade": {"start":[x,y,z],"end":[x,y,z],
+    "radius_m":0.02}}], "frames": [0,...], "lens": "standard35", "camera":
+    {"pos":[x,y,z]}} (or top-level "track"/"track_path" for one character).
+    out_dir: folder for written PNG/BVH files (created if missing).
+    passes: JSON list or comma list of openpose,depth,normal,id_mask,bvh,blade
+    (empty = openpose,depth,normal,bvh).
+    Writes files (openpose_f0000.png, depth_f0000.png, normal_f0000.png,
+    id_mask_f0000.png, blade_layer_f0000.png, bvh_<entity>.bvh) and returns a
+    compact JSON manifest: paths, frame_count, resolution, camera_convention,
+    occlusion_stats, warnings, skipped (missing optional Pillow/NumPy)."""
+    try:
+        manifest = _previz_bundle.build_previz_bundle(
+            spec, out_dir, passes=(passes if str(passes).strip() else None),
+            camera_convention=camera_convention,
+            width=(int(width) if width else None),
+            height=(int(height) if height else None),
+            format=format, occlusion_margin_m=float(occlusion_margin_m))
+        return json.dumps(manifest, ensure_ascii=False)
+    except Exception as ex:
+        return json.dumps({"schema": _previz_bundle.BUNDLE_SCHEMA, "ok": False,
+                           "error": str(ex)}, ensure_ascii=False)
 
 if __name__ == "__main__":
     mcp.run()

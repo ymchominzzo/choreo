@@ -1266,5 +1266,549 @@ class TestStage2CapsuleFallback(unittest.TestCase):
         self.assertIn("ok ", res.stdout)
 
 
+# ====================================================================== Stage 3
+def two_track_entities():
+    """같은 합성 포즈 2명: A 앞(z +0.6m) · B 뒤(z −0.8m, x+0.2·y+0.15 오프셋).
+    B 의 몸통/머리 쪽 키포인트들이 A 몸 뒤로 들어간다."""
+    track = make_fixture_track()
+    ent_a = {"name": "A_front", "track": track, "offset": [0.0, 0.0, 0.6], "frame_index": 0}
+    ent_b = {"name": "B_back", "track": track, "offset": [0.2, 0.15, -0.8], "frame_index": 0}
+    return ent_a, ent_b
+
+
+def blade_scene(z_local=-0.3, radius_m=0.06, blade=True):
+    """A(앞 평면 몸통 quad: x∈[-0.3,0.3], y∈[1.0,1.6], GNM z=+0.3 → 깊이 4.2m)
+    + B(뒤, 화면 밖 트랙). B 의 명시적 수평 블레이드가 y=1.3 에서 A 몸통을 가로지른다.
+    z_local<0 = 몸통 뒤(GNM z=-0.3, 깊이 4.8m), z_local>0 = 앞. 로컬 x [-4.8,-3.2]
+    + B offset x=+4 → 월드 x∈[-0.8,0.8].
+    """
+    va, ta = make_quad_gnm(0.3, cx=0.0, cy=1.3, hw=0.30, hh=0.30)
+    ent_a = {"name": "A_front", "vertices": va, "triangles": ta}
+    track = make_fixture_track(frames=1, with_links=False)
+    ent_b = {"name": "B_back", "track": track, "offset": [4.0, 0.0, 0.0], "frame_index": 0}
+    if blade:
+        ent_b["blade"] = {"start": [-4.8, 1.3, z_local], "end": [-3.2, 1.3, z_local],
+                          "radius_m": radius_m}
+    return [ent_a, ent_b]
+
+
+class TestStage3OpenPoseSceneData(unittest.TestCase):
+    """멀티캐릭터 OpenPose 공유 Z-버퍼 가림 — 데이터(stdlib 경로 포함)."""
+
+    def setUp(self):
+        self.ent_a, self.ent_b = two_track_entities()
+        self.ents = [self.ent_a, self.ent_b]
+        self.W, self.H = 160, 90
+
+    def test_occluded_back_keypoints_marked_and_masked(self):
+        d = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W, height=self.H)
+        self.assertEqual(d["schema"], ce.OPENPOSE_SCENE_SCHEMA)
+        self.assertEqual(d["schema"], "choreo-controlnet-openpose-scene/1")
+        self.assertEqual(d["format"], "coco18")
+        self.assertEqual(d["camera_convention"], "physical")
+        self.assertEqual(d["coordinate_space"], "image_px")
+        self.assertEqual(d["image_px"], [1920, 1080])
+        self.assertEqual(d["raster_px"], [self.W, self.H])
+        self.assertEqual(d["occlusion_margin_m"], 0.12)
+        self.assertTrue(d["mask_occluded"])
+        self.assertEqual(d["occlusion_test"], "shared_z_buffer")
+        self.assertEqual(d["entity_names"], ["A_front", "B_back"])
+        self.assertEqual(d["entity_ids"], [1, 2])
+        self.assertEqual(d["entity_frames"], [0, 0])
+        self.assertEqual(d["keypoint_names"], COCO18_NAMES)
+        self.assertEqual(d["limbs"][0], [1, 2])
+        self.assertEqual(len(d["entities"]), 2)
+        json.dumps(d)   # 순수 JSON 직렬화 가능
+
+        a, b = d["entities"]
+        self.assertEqual(a["id"], 1)
+        self.assertEqual(b["id"], 2)
+        self.assertEqual(a["occluded_count"], 0)      # 앞사람은 가리지 않는다
+        self.assertGreater(b["occluded_count"], 0)    # 뒷사람 일부 키포인트는 가림
+        self.assertEqual(len(b["keypoints"]), 18)
+        self.assertEqual(len(b["occluded"]), 18)
+        for i, occ in enumerate(b["occluded"]):
+            if occ:
+                self.assertIsNone(b["keypoints"][i], COCO18_NAMES[i])   # 마스킹 → 그리지 않음
+                self.assertIsNotNone(b["keypoints_raw"][i])
+                self.assertIsNotNone(b["depths_m"][i])
+            else:
+                self.assertEqual(b["keypoints"][i], b["keypoints_raw"][i])
+        occ = d["occlusion"]
+        self.assertEqual(occ["test"], "shared_z_buffer")
+        self.assertEqual(occ["keypoints_occluded"], b["occluded_count"])
+        self.assertEqual(occ["by_entity"][0]["name"], "A_front")
+        self.assertEqual(occ["by_entity"][0]["occluded"], 0)
+        self.assertEqual(occ["by_entity"][1]["occluded"], b["occluded_count"])
+        # eyes/keypoints 총계: COCO18 중 파생 포함 16개(귀 2개 없음) × 2명 = 32
+        self.assertEqual(occ["keypoints_total"], 32)
+
+    def test_xray_mode_keeps_coordinates_but_flags_occluded(self):
+        masked = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                               height=self.H)
+        xray = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                             height=self.H, mask_occluded=False)
+        self.assertFalse(xray["mask_occluded"])
+        a_m, b_m = masked["entities"]
+        a_x, b_x = xray["entities"]
+        self.assertEqual(b_x["occluded"], b_m["occluded"])
+        self.assertEqual(b_x["keypoints"], b_x["keypoints_raw"])
+        self.assertEqual(b_m["keypoints_raw"], b_x["keypoints_raw"])
+        self.assertNotEqual(b_m["keypoints"], b_x["keypoints"])
+        self.assertEqual(a_x["keypoints"], a_x["keypoints_raw"])
+
+    def test_occlusion_rule_matches_shared_zbuffer_directly(self):
+        d = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                          height=self.H)
+        r = ce.rasterize_scene(None, 0, entities=self.ents, camera=CAM0,
+                               camera_convention="physical", width=self.W, height=self.H)
+        margin = d["occlusion_margin_m"]
+        for eid, ent in enumerate(d["entities"], start=1):
+            for kp, flag, kd in zip(ent["keypoints_raw"], ent["occluded"], ent["depths_m"]):
+                if kp is None:
+                    self.assertFalse(flag)
+                    continue
+                ix = min(self.W - 1, int(kp[0] * self.W / 1920.0))
+                iy = min(self.H - 1, int(kp[1] * self.H / 1080.0))
+                depth_buf = r["depth_m"]
+                ids_buf = r["entity_id"]
+                if isinstance(depth_buf, list):       # stdlib 백엔드(중첩 list)
+                    z_buf = float(depth_buf[iy][ix])
+                    id_buf = int(ids_buf[iy][ix])
+                else:
+                    z_buf = float(depth_buf[iy, ix])
+                    id_buf = int(ids_buf[iy, ix])
+                expect = (id_buf != 0 and id_buf != eid and math.isfinite(z_buf)
+                          and z_buf < kd - margin)
+                self.assertEqual(bool(flag), expect, (ent["name"], kp, z_buf, id_buf, kd))
+        # margin 을 크게 하면 아무도 가리지 않는다 / 0 이면 여전히 가리다
+        wide = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                             height=self.H, occlusion_margin_m=50.0)
+        self.assertEqual(wide["occlusion"]["keypoints_occluded"], 0)
+        tight = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                              height=self.H, occlusion_margin_m=0.0)
+        self.assertGreaterEqual(tight["occlusion"]["keypoints_occluded"], 1)
+
+    def test_scene_openpose_errors(self):
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data([], camera=CAM0)
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data(None, camera=CAM0)
+        va, ta = make_quad_gnm(0.3)
+        with self.assertRaises(ValueError):          # track 없는 메시 엔티티 → OpenPose 불가
+            ce.export_openpose_scene_data([{"name": "mesh_only", "vertices": va,
+                                            "triangles": ta}], camera=CAM0)
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data(self.ents, camera=CAM0, format="mpi")
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data(self.ents, camera=CAM0, camera_convention="mirror")
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data(self.ents, camera=CAM0, occlusion_margin_m=-0.1)
+        with self.assertRaises(ValueError):
+            ce.export_openpose_scene_data(self.ents, camera=CAM0, width=0)
+        with self.assertRaises(IndexError):
+            ce.export_openpose_scene_data([{**self.ent_b, "frame_index": FIXTURE_FRAMES}],
+                                          camera=CAM0)
+
+    def test_scene_data_stdlib_dash_S(self):
+        code = textwrap.dedent('''
+            import sys, json
+            import controlnet_export as ce, test_controlnet_export as T
+            assert "PIL" not in sys.modules and "numpy" not in sys.modules, "lazy import broken"
+            track = T.make_fixture_track()
+            cam = T.CAM0
+            ents = [
+              {"name": "A_front", "track": track, "offset": [0.0, 0.0, 0.6], "frame_index": 0,
+               "blade": {"start": [-0.8, 1.4, 0.0], "end": [0.8, 1.4, 0.0], "radius_m": 0.05}},
+              {"name": "B_back", "track": track, "offset": [0.2, 0.15, -0.8], "frame_index": 0},
+            ]
+            d = ce.export_openpose_scene_data(ents, camera=cam, width=64, height=36)
+            assert d["schema"] == "choreo-controlnet-openpose-scene/1"
+            assert d["entities"][0]["occluded_count"] == 0
+            assert d["entities"][1]["occluded_count"] > 0
+            occ = d["entities"][1]["occluded"]
+            i = occ.index(True)
+            assert d["entities"][1]["keypoints"][i] is None
+            assert d["entities"][1]["keypoints_raw"][i] is not None
+            d2 = ce.export_openpose_scene_data(ents, camera=cam, width=64, height=36,
+                                               mask_occluded=False)
+            assert d2["entities"][1]["keypoints"][i] == d2["entities"][1]["keypoints_raw"][i]
+            r = ce.rasterize_scene(None, 0, entities=ents, camera=cam, width=64, height=36)
+            assert r["backend"] == "stdlib"
+            assert isinstance(r["blade_mask"][0], list) and isinstance(r["blade_mask"][0][0], bool)
+            assert r["blade_pixels"] > 0 and r["entity_has_blade"] == [True, True]
+            for fn in (lambda: ce.render_openpose_scene_png(ents, "unused.png"),
+                       lambda: ce.render_blade_layer_occluded_png(None, 0, "unused.png", entities=ents)):
+                try:
+                    fn()
+                    raise SystemExit("expected ImportError")
+                except ImportError as exc:
+                    assert "Pillow" in str(exc)
+            print("ok", d["entities"][1]["occluded_count"], r["blade_pixels"])
+        ''')
+        res = subprocess.run([sys.executable, "-S", "-c", code], cwd=str(HERE),
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("ok ", res.stdout)
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow not installed")
+class TestStage3OpenPoseScenePng(unittest.TestCase):
+    def setUp(self):
+        self.ent_a, self.ent_b = two_track_entities()
+        self.ents = [self.ent_a, self.ent_b]
+        self.W, self.H = 480, 270
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def path(self, name):
+        return os.path.join(self.td.name, name)
+
+    def test_occluded_keypoint_not_drawn_over_front_character(self):
+        from PIL import Image
+        data = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                             height=self.H)
+        back = data["entities"][1]
+        idx = back["occluded"].index(True)
+        kp = back["keypoints_raw"][idx]
+        kp_col = tuple(data["keypoint_colors"][idx])
+        masked = ce.render_openpose_scene_png(self.ents, self.path("masked.png"), camera=CAM0,
+                                              width=self.W, height=self.H)
+        xray = ce.render_openpose_scene_png(self.ents, self.path("xray.png"), camera=CAM0,
+                                            width=self.W, height=self.H, mask_occluded=False)
+        px = (min(self.W - 1, int(kp[0] * self.W / 1920.0)),
+              min(self.H - 1, int(kp[1] * self.H / 1080.0)))
+        with Image.open(masked) as a, Image.open(xray) as b:
+            self.assertEqual(a.size, (self.W, self.H))
+            self.assertEqual(a.mode, "RGB")
+            self.assertEqual(a.getpixel((0, 0)), (0, 0, 0))
+            m_px = a.getpixel(px)
+            x_px = b.getpixel(px)
+            self.assertLessEqual(max(abs(x_px[c] - kp_col[c]) for c in range(3)), 8,
+                                 (x_px, kp_col))        # 엑스레이: 가려진 관절이 그려진다
+            self.assertGreater(max(abs(m_px[c] - kp_col[c]) for c in range(3)), 40,
+                               (m_px, kp_col))          # 마스킹: 그 관절은 그려지지 않는다
+            self.assertLess(non_black_count(a), non_black_count(b))
+            # 가려진 키포인트 화소는 실제로 앞 엔티티 몸통 영역이다
+            r = ce.rasterize_scene(None, 0, entities=self.ents, camera=CAM0,
+                                   width=self.W, height=self.H)
+            self.assertEqual(int(r["entity_id"][px[1], px[0]]), 1)
+
+    def test_single_entity_scene_has_no_occlusion(self):
+        from PIL import Image
+        data = ce.export_openpose_scene_data([self.ent_b], camera=CAM0, width=self.W,
+                                             height=self.H)
+        self.assertEqual(data["occlusion"]["keypoints_occluded"], 0)
+        self.assertTrue(all(not f for f in data["entities"][0]["occluded"]))
+        out = ce.render_openpose_scene_png([self.ent_b], self.path("single.png"),
+                                           camera=CAM0, width=self.W, height=self.H)
+        with Image.open(out) as im:
+            self.assertGreater(non_black_count(im), 500)
+
+    def test_scene_render_stdlib_backend_without_numpy(self):
+        from PIL import Image
+        with unittest.mock.patch.object(ce, "_try_import_numpy", return_value=None):
+            out = ce.render_openpose_scene_png(self.ents, self.path("m_stdlib.png"),
+                                               camera=CAM0, width=self.W, height=self.H)
+            d = ce.export_openpose_scene_data(self.ents, camera=CAM0, width=self.W,
+                                             height=self.H)
+            self.assertGreater(d["entities"][1]["occluded_count"], 0)
+        with Image.open(out) as im:
+            self.assertEqual(im.size, (self.W, self.H))
+            self.assertGreater(non_black_count(im), 500)
+
+    def test_openpose_scene_png_blade_out_path_and_errors(self):
+        from PIL import Image
+        b_with_blade = dict(self.ent_b, blade={"start": [-0.8, 1.3, 0.0], "end": [0.8, 1.3, 0.0],
+                                               "radius_m": 0.08})
+        with_blade = [dict(self.ent_a), b_with_blade]
+        op = self.path("op_blade.png")
+        bp = self.path("blade_side.png")
+        out = ce.render_openpose_scene_png(with_blade, op, camera=CAM0, width=self.W,
+                                           height=self.H, blade_out_path=bp)
+        self.assertEqual(out, op)
+        self.assertTrue(os.path.isfile(bp))
+        with Image.open(op) as im:
+            self.assertEqual(im.size, (self.W, self.H))
+            self.assertGreater(non_black_count(im), 200)
+        with Image.open(bp) as im:
+            self.assertGreater(non_black_count(im), 50)
+        self.assertEqual(Path(bp).read_bytes(),
+                         Path(ce.render_blade_layer_occluded_png(
+                             None, 0, self.path("blade_direct.png"), entities=with_blade,
+                             camera=CAM0, width=self.W, height=self.H)).read_bytes())
+        with self.assertRaises(ValueError):
+            ce.render_openpose_scene_png(self.ents, self.path("x.png"), camera=CAM0,
+                                         format="nope")
+        with self.assertRaises(ValueError):
+            ce.render_openpose_scene_png(self.ents, self.path("x.png"), camera=CAM0,
+                                         camera_convention="mirror")
+        with self.assertRaises(ValueError):
+            ce.render_openpose_scene_png(self.ents, self.path("x.png"), camera=CAM0,
+                                         occlusion_margin_m=-1)
+
+    def test_scene_render_does_not_mutate_entities(self):
+        before = json.dumps(self.ents, sort_keys=True)
+        ce.render_openpose_scene_png(self.ents, self.path("mut.png"), camera=CAM0,
+                                     width=160, height=90)
+        self.assertEqual(json.dumps(self.ents, sort_keys=True), before)
+
+
+class TestStage3BladeZBuffer(unittest.TestCase):
+    """무기/칼날을 공유 Z-버퍼에 래스터화 — 앞 몸통이 자르는 픽셀 검증."""
+
+    def setUp(self):
+        self.W, self.H = 320, 180
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+    def test_blade_behind_torso_cut_by_front_zbuffer(self):
+        import numpy as np
+        ents = blade_scene(z_local=-0.3, radius_m=0.06)
+        r = ce.rasterize_scene(None, 0, entities=ents, camera=CAM0,
+                               camera_convention="physical", width=self.W, height=self.H)
+        self.assertEqual(r["entity_has_blade"], [False, True])
+        self.assertEqual(r["blade_entity_ids"], [2] if r["blade_pixels"] else [])
+        self.assertGreater(r["blade_pixels"], 100)
+        bm = r["blade_mask"]
+        self.assertEqual(bm.shape, (self.H, self.W))
+        self.assertEqual(bm.dtype, np.bool_)
+        ids = r["entity_id"]
+        depth = r["depth_m"]
+        # 블레이드 캡슐 단독 래스터(B 만, 트랙 몸통은 화면 밖이라 무관) → 전체 블레이드 형상
+        rb = ce.rasterize_scene(None, 0, entities=[ents[1]], camera=CAM0,
+                                camera_convention="physical", width=self.W, height=self.H)
+        blade_all = rb["blade_mask"]
+        self.assertGreater(int(blade_all.sum()), r["blade_pixels"] + 100)
+        occluded_blade = blade_all & ~bm
+        self.assertGreater(int(occluded_blade.sum()), 100)
+        # 가려진 블레이드 픽셀 = 앞 몸통(A, id=1)이 차지, 깊이는 A 표면(4.2m), 블레이드(≈4.8m)보다 가깝다
+        self.assertTrue((ids[occluded_blade] == 1).all())
+        self.assertTrue(np.allclose(depth[occluded_blade], 4.2, atol=1e-6))
+        self.assertLess(float(depth[occluded_blade].max()), 4.8 - 0.05)
+        # 가시 블레이드 픽셀 = 뒤 엔티티(B, id=2) 소유이고 깊이는 블레이드(4.8 − 반지름 부근)
+        vis = bm
+        self.assertTrue((ids[vis] == 2).all())
+        self.assertTrue(((depth[vis] > 4.6) & (depth[vis] < 4.8)).all(),
+                        (float(depth[vis].min()), float(depth[vis].max())))
+        self.assertGreater(float(depth[vis].min()), float(depth[occluded_blade].max()))
+        # 앞 몸통 영역 안에서는 가시 블레이드 픽셀이 하나도 없다(몸통이 깊이에서 이김)
+        a_region = ce.rasterize_scene(None, 0, entities=[ents[0]], camera=CAM0,
+                                      width=self.W, height=self.H)["entity_id"] > 0
+        self.assertEqual(int((bm & a_region).sum()), 0)
+        self.assertEqual(int((occluded_blade & a_region).sum()), int(occluded_blade.sum()))
+        # 몸통이 없는 좌우 바깥(x≈±0.6m)에는 블레이드가 보인다 — 중간만 고운 빈자리
+        # (physical: GNM (x, y, z) → choreo (x, y, −z); 블레이드는 GNM z=−0.3 → choreo z=+0.3)
+        lens = engine.resolve_lens("standard35")
+        for world_x in (-0.6, 0.6):
+            p = engine.project((world_x, 1.3, 0.3), lens, CAM0_FULL)["screen"]
+            px = (int(p[0] * self.W / 1920.0), int(p[1] * self.H / 1080.0))
+            self.assertTrue(bool(bm[px[1], px[0]]), px)
+        # 중앙(몸통 GNM z=+0.3 → choreo z=−0.3, x=0,y=1.3)은 몸통이다 → 가시 블레이드 없음
+        mid = engine.project((0.0, 1.3, -0.3), lens, CAM0_FULL)["screen"]
+        self.assertFalse(bool(bm[int(mid[1] * self.H / 1080.0), int(mid[0] * self.W / 1920.0)]))
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+    def test_blade_in_front_occludes_front_torso(self):
+        import numpy as np
+        ents = blade_scene(z_local=0.6, radius_m=0.06)    # 블레이드 z=+0.6 → 깊이 3.9m (몸통 4.2m보다 앞)
+        r = ce.rasterize_scene(None, 0, entities=ents, camera=CAM0,
+                               camera_convention="physical", width=self.W, height=self.H)
+        bm = r["blade_mask"]
+        self.assertGreater(int(bm.sum()), 200)
+        ids = r["entity_id"]
+        depth = r["depth_m"]
+        self.assertTrue((ids[bm] == 2).all())            # 앞 블레이드는 소유 엔티티(B) id 로 몸통을 덮는다
+        self.assertTrue((depth[bm] < 4.2).all())
+        # 같은 화소가 블레이드 없으면 A 몸통(id=1) 또는 배경(0)이다 — 몸통 영역 안에는 A 가 있어야
+        r0 = ce.rasterize_scene(None, 0, entities=blade_scene(blade=False), camera=CAM0,
+                                width=self.W, height=self.H)
+        a_region0 = r0["entity_id"] > 0
+        self.assertGreater(int((bm & a_region0).sum()), 100)       # 블레이드가 몸통을 실제로 덮는다
+        self.assertTrue((r0["entity_id"][bm & a_region0] == 1).all())
+        self.assertTrue((r0["entity_id"][bm & ~a_region0] == 0).all())
+        # 몸통 밖 바깥 부분만 블레이드가 보이는 뒤(z=-0.3) 경우보다 가시 픽셀이 훨씬 많다
+        r_back = ce.rasterize_scene(None, 0, entities=blade_scene(z_local=-0.3),
+                                    camera=CAM0, width=self.W, height=self.H)
+        self.assertGreater(int(bm.sum()), r_back["blade_pixels"] + 100)
+
+    def test_blade_from_track_links_and_explicit_validation(self):
+        track = make_fixture_track(with_links=True)
+        r = ce.rasterize_scene(None, 0, entities=[{"name": "gnm", "track": track,
+                                                   "frame_index": 0}], camera=CAM0,
+                               width=160, height=90)
+        # entities 장면에서는 트랙 links.blade_tip 으로 블레이드 자동 생성 (손 위로 0.9m)
+        self.assertEqual(r["entity_has_blade"], [True])
+        self.assertGreater(r["blade_pixels"], 0)
+        self.assertEqual(r["blade_entity_ids"], [1])
+        # 단일 track= 레거시 인터페이스는 기존 출력 보존 — 블레이드를 자동으로 넣지 않는다
+        single = ce.rasterize_scene(track, 0, camera=CAM0, width=160, height=90)
+        self.assertEqual(single["entity_has_blade"], [False])
+        self.assertEqual(single["blade_pixels"], 0)
+        # 명시 blade 가 링크보다 우선한다
+        explicit = ce.rasterize_scene(None, 0, entities=[{
+            "name": "gnm", "track": track, "frame_index": 0,
+            "blade": {"start": [-0.5, 1.2, 0.0], "end": [0.5, 1.2, 0.0], "radius_m": 0.08}}],
+            camera=CAM0, width=160, height=90)
+        self.assertGreater(explicit["blade_pixels"], r["blade_pixels"])
+        # blade_radius_m 로 링크 자동 블레이드 굵기를 바꿀 수 있다
+        thick = ce.rasterize_scene(None, 0, entities=[{"name": "gnm", "track": track,
+                                                      "frame_index": 0,
+                                                      "blade_radius_m": 0.04}],
+                                   camera=CAM0, width=160, height=90)
+        self.assertGreater(thick["blade_pixels"], r["blade_pixels"])
+        # 잘못된 blade → ValueError
+        for bad in ({"start": [0, 1], "end": [1, 1, 1]},
+                    {"start": [0, 1, 0], "end": [1, 1, 0], "radius_m": 0},
+                    {"start": [0, 1, 0], "end": [1, 1, 0], "radius_m": -0.02},
+                    {"start": [0, "x", 0], "end": [1, 1, 0]},
+                    "blade"):
+            with self.assertRaises(ValueError):
+                ce.rasterize_scene(None, 0, entities=[{"name": "g", "track": track,
+                                                       "blade": bad}], camera=CAM0,
+                                   width=64, height=36)
+        with self.assertRaises(ValueError):
+            ce.rasterize_scene(None, 0, entities=[{"name": "g", "track": track,
+                                                   "blade_radius_m": -1}], camera=CAM0)
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy not installed")
+    def test_blade_z_buffer_does_not_mutate_inputs(self):
+        ents = blade_scene(z_local=-0.3)
+        before = json.dumps(ents, sort_keys=True)
+        ce.rasterize_scene(None, 0, entities=ents, camera=CAM0, width=160, height=90)
+        self.assertEqual(json.dumps(ents, sort_keys=True), before)
+
+    def test_blade_stdlib_nested_list_path(self):
+        track = make_fixture_track(frames=1, with_links=False)
+        ents = [{"name": "A_front", "track": track, "offset": [0.0, 0.0, 0.6],
+                 "frame_index": 0},
+                {"name": "B_back", "track": track, "offset": [0.2, 0.15, -0.8],
+                 "frame_index": 0, "blade": {"start": [-0.8, 1.4, 0.0],
+                                              "end": [0.8, 1.4, 0.0], "radius_m": 0.05}}]
+        with unittest.mock.patch.object(ce, "_try_import_numpy", return_value=None):
+            r = ce.rasterize_scene(None, 0, entities=ents, camera=CAM0,
+                                   camera_convention="physical", width=96, height=54)
+        self.assertEqual(r["backend"], "stdlib")
+        self.assertIsInstance(r["blade_mask"][0][0], bool)
+        self.assertGreater(r["blade_pixels"], 10)
+        self.assertEqual(r["blade_entity_ids"], [2])
+        self.assertEqual(r["entity_has_blade"], [False, True])
+        # 뒤 블레이드는 앞 몸통(id=1) 영역에서 잘린다
+        ids = r["entity_id"]
+        for y in range(54):
+            for x in range(96):
+                if r["blade_mask"][y][x]:
+                    self.assertEqual(ids[y][x], 2)
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow not installed")
+class TestStage3BladePng(unittest.TestCase):
+    def setUp(self):
+        self.W, self.H = 320, 180
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def path(self, name):
+        return os.path.join(self.td.name, name)
+
+    def test_blade_layer_occluded_png_gap_in_middle(self):
+        from PIL import Image
+        ents = blade_scene(z_local=-0.3, radius_m=0.06)
+        out = ce.render_blade_layer_occluded_png(None, 0, self.path("blade_occ.png"),
+                                                 entities=ents, camera=CAM0,
+                                                 width=self.W, height=self.H)
+        r = ce.rasterize_scene(None, 0, entities=ents, camera=CAM0,
+                               width=self.W, height=self.H)
+        with Image.open(out) as im:
+            self.assertEqual(im.size, (self.W, self.H))
+            self.assertEqual(im.mode, "RGB")
+            arr = im.convert("L")
+            hist = arr.histogram()
+            # 흰 픽셀 수 == 가시 블레이드 픽셀 수 (래스터와 같은 해상도 → 정확히 일치)
+            self.assertEqual(hist[0], self.W * self.H - r["blade_pixels"])
+            self.assertEqual(hist[255], r["blade_pixels"])
+        arr2 = Image.open(out).convert("L")
+        lens = engine.resolve_lens("standard35")
+        def px_of(wx, wy, wz):
+            p = engine.project((wx, wy, wz), lens, CAM0_FULL)["screen"]
+            return int(p[0] * self.W / 1920.0), int(p[1] * self.H / 1080.0)
+        # 몸통 뒤 중앙(깊이 4.8m, x=0) — 몸통이 자른 빈자리 → 검정
+        mid = px_of(0.0, 1.3, 0.3)
+        self.assertEqual(arr2.getpixel(mid), 0)
+        # 몸통 바깥 좌우(x=±0.6) — 블레이드가 보인다 → 흰색
+        for wx in (-0.6, 0.6):
+            p = px_of(wx, 1.3, 0.3)
+            self.assertEqual(arr2.getpixel(p), 255, (wx, p))
+        # 색 지정 + 블레이드 없는 장면 → 전부 검정
+        empty = ce.render_blade_layer_occluded_png(None, 0, self.path("blade_empty.png"),
+                                                   entities=blade_scene(blade=False),
+                                                   camera=CAM0, width=self.W, height=self.H)
+        with Image.open(empty) as im:
+            self.assertEqual(non_black_count(im), 0)
+        colored = ce.render_blade_layer_occluded_png(None, 0, self.path("blade_col.png"),
+                                                     entities=ents, camera=CAM0,
+                                                     width=self.W, height=self.H,
+                                                     color=(255, 80, 0))
+        with Image.open(colored) as im:
+            p = px_of(0.6, 1.3, 0.3)
+            self.assertEqual(im.getpixel(p), (255, 80, 0))
+        with self.assertRaises(ValueError):
+            ce.render_blade_layer_occluded_png(None, 0, self.path("x.png"), entities=ents,
+                                               camera=CAM0, color=(300, 0, 0))
+
+    def test_blade_layer_single_track_auto_link(self):
+        from PIL import Image
+        track = make_fixture_track(with_links=True)
+        out = ce.render_blade_layer_occluded_png(track, 0, self.path("blade_trk.png"),
+                                                 camera=CAM0, width=self.W, height=self.H)
+        with Image.open(out) as im:
+            self.assertGreater(non_black_count(im), 50)
+        no_links = ce.render_blade_layer_occluded_png({**track, "links": {}}, 0,
+                                                      self.path("blade_nolink.png"),
+                                                      camera=CAM0, width=self.W, height=self.H)
+        with Image.open(no_links) as im:
+            self.assertEqual(non_black_count(im), 0)
+
+    def test_depth_normal_id_mask_include_blade(self):
+        from PIL import Image
+        import numpy as np
+        ents = blade_scene(z_local=-0.3, radius_m=0.06)
+        d_out = ce.render_depth_png(None, 0, self.path("d_blade.png"), entities=ents,
+                                    camera=CAM0, camera_convention="physical",
+                                    width=self.W, height=self.H, near_m=4.0, far_m=5.0)
+        d_no = ce.render_depth_png(None, 0, self.path("d_noblade.png"),
+                                   entities=blade_scene(blade=False), camera=CAM0,
+                                   camera_convention="physical", width=self.W,
+                                   height=self.H, near_m=4.0, far_m=5.0)
+        with Image.open(d_out) as a, Image.open(d_no) as b:
+            da = np.asarray(a.convert("L"), dtype=np.int32)
+            db = np.asarray(b.convert("L"), dtype=np.int32)
+        r = ce.rasterize_scene(None, 0, entities=ents, camera=CAM0,
+                               width=self.W, height=self.H)
+        bm = r["blade_mask"]
+        # 가시 블레이드 픽셀은 블레이드 없을 때 배경(0)이던 곳, 블레이드 깊이(4.74m→어둡다)
+        self.assertTrue((db[bm] == 0).all())
+        self.assertTrue(((da[bm] > 0) & (da[bm] < 204)).all(),
+                        (int(da[bm].min()), int(da[bm].max())))
+        # 몸통 영역(가려진 블레이드 부분)은 블레이드 없을 때와 똑같다 — 깊이 버퍼를 건드리지 않음
+        a_region = ce.rasterize_scene(None, 0, entities=[ents[0]], camera=CAM0,
+                                      width=self.W, height=self.H)["entity_id"] > 0
+        self.assertTrue((da[a_region] == db[a_region]).all())
+        # NULL 마스크: 가시 블레이드 픽셀은 B(2번) 색(128), 몸통은 A(1번) 색(255)
+        id_out = ce.render_id_mask_png(None, 0, self.path("id_blade.png"), entities=ents,
+                                       camera=CAM0, width=self.W, height=self.H)
+        with Image.open(id_out) as im:
+            ai = np.asarray(im.convert("L"), dtype=np.int32)
+        self.assertTrue((ai[bm] == 128).all())
+        self.assertTrue((ai[a_region & ~bm] == 255).all())
+        # NORMAL: 블레이드 픽셀은 법선 색(비검정) — 블레이드 없는 그림에서 검정이던 곳
+        n_out = ce.render_normal_png(None, 0, self.path("n_blade.png"), entities=ents,
+                                     camera=CAM0, width=self.W, height=self.H)
+        with Image.open(n_out) as im:
+            an = np.asarray(im.convert("RGB"), dtype=np.int32)
+        self.assertGreater(int((an[bm].sum(axis=1) > 0).sum()), 50)
+        self.assertTrue((an[bm, 2] > 0).all())      # 카메라 쪽 면 → B 채널 > 0
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
