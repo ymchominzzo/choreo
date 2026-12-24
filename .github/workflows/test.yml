@@ -1,0 +1,39 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  stdlib-tests:
+    name: stdlib tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 1) Pure standard library (no site-packages): Pillow/NumPy tests skip cleanly.
+      - name: controlnet_export (stdlib)
+        run: python3 -S test_controlnet_export.py
+      - name: previz_3d BVH (stdlib)
+        run: python3 -S test_previz_3d.py
+      - name: previz_bundle (stdlib)
+        run: python3 -S test_previz_bundle.py
+
+      # 2) Optional dependencies: Pillow/NumPy PNG+mesh paths and the MCP tool test.
+      - name: Install optional dependencies
+        run: python3 -m pip install -r requirements.txt pillow numpy
+      - name: controlnet_export (full)
+        run: python3 test_controlnet_export.py
+      - name: previz_3d BVH (full)
+        run: python3 test_previz_3d.py
+      - name: previz_bundle + server tool (full)
+        run: python3 test_previz_bundle.py
