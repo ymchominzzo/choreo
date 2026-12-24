@@ -7,8 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  stdlib-tests:
-    name: stdlib tests (Python ${{ matrix.python-version }})
+  tests:
+    name: tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -20,20 +20,29 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # 1) Pure standard library (no site-packages): Pillow/NumPy tests skip cleanly.
-      - name: controlnet_export (stdlib)
-        run: python3 -S test_controlnet_export.py
-      - name: previz_3d BVH (stdlib)
-        run: python3 -S test_previz_3d.py
-      - name: previz_bundle (stdlib)
-        run: python3 -S test_previz_bundle.py
+      # 1) Pure standard library (no site-packages): Pillow/NumPy/mcp paths skip cleanly.
+      #    Runs every test_*.py except test_client.py / test_lens.py, which import `mcp`
+      #    at module level and run in the full job below.
+      - name: stdlib suite (all test_*.py except mcp-only)
+        run: |
+          set -eu
+          for f in test_*.py; do
+            case "$f" in
+              test_client.py|test_lens.py)
+                echo "skip (needs mcp, runs in full suite): $f"
+                continue ;;
+            esac
+            echo "== $f (python3 -S)"
+            python3 -S "$f"
+          done
 
-      # 2) Optional dependencies: Pillow/NumPy PNG+mesh paths and the MCP tool test.
+      # 2) Optional dependencies (mcp + Pillow + NumPy): full suite, all test_*.py.
       - name: Install optional dependencies
         run: python3 -m pip install -r requirements.txt pillow numpy
-      - name: controlnet_export (full)
-        run: python3 test_controlnet_export.py
-      - name: previz_3d BVH (full)
-        run: python3 test_previz_3d.py
-      - name: previz_bundle + server tool (full)
-        run: python3 test_previz_bundle.py
+      - name: full suite (all test_*.py)
+        run: |
+          set -eu
+          for f in test_*.py; do
+            echo "== $f (python3)"
+            python3 "$f"
+          done
